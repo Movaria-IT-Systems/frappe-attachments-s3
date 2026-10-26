@@ -1,10 +1,14 @@
 from __future__ import unicode_literals
 
 import datetime
+import mimetypes
 import os
 import random
 import re
 import string
+import unicodedata
+from urllib.parse import quote
+
 import boto3
 
 from botocore.client import Config
@@ -14,6 +18,45 @@ import frappe
 
 
 import magic
+
+
+_TRANSLITERATION = str.maketrans({
+    'ä': 'ae', 'ö': 'oe', 'ü': 'ue',
+    'Ä': 'Ae', 'Ö': 'Oe', 'Ü': 'Ue',
+    'ß': 'ss', 'ẞ': 'SS',
+})
+
+
+def to_ascii(file_name):
+    """
+    Transliterates a file name to ASCII. Normalises to NFC first so that
+    decomposed names (as sent by macOS) give the same result.
+    """
+    file_name = unicodedata.normalize('NFC', file_name or '').translate(_TRANSLITERATION)
+    file_name = unicodedata.normalize('NFKD', file_name)
+    return file_name.encode('ascii', 'ignore').decode('ascii')
+
+
+def ensure_base_name(file_name, default='file'):
+    """
+    Prefixes a default base name if nothing but the extension is left,
+    e.g. '.pdf' -> 'file.pdf'.
+    """
+    if not re.search('[0-9a-zA-Z]', file_name.rsplit('.', 1)[0]):
+        file_name = default + file_name
+    return file_name
+
+
+def content_disposition(file_name, disposition='attachment'):
+    """
+    Content-Disposition header for a download, with an ASCII fallback and
+    the original name in RFC 5987 encoding.
+    """
+    fallback = re.sub(r'[^\x20-\x7e]|["\\]', '', to_ascii(file_name)).strip()
+    fallback = ensure_base_name(fallback, default='download')
+    return "{}; filename=\"{}\"; filename*=UTF-8''{}".format(
+        disposition, fallback, quote(file_name, safe='')
+    )
 
 
 class S3Operations(object):
@@ -52,7 +95,7 @@ class S3Operations(object):
         Strips file charachters which doesnt match the regex.
         """
         regex = re.compile('[^0-9a-zA-Z._-]')
-        file_name = regex.sub('', file_name)
+        file_name = regex.sub('', to_ascii(file_name))
         return file_name
 
     def key_generator(self, file_name, parent_doctype, parent_name):
@@ -69,11 +112,14 @@ class S3Operations(object):
                 )
                 if k:
                     return k.rstrip('/').lstrip('/')
-            except:
-                pass
+            except Exception:
+                frappe.log_error(
+                    title="S3 Key Generator Error",
+                    message=frappe.get_traceback(),
+                )
 
         file_name = file_name.replace(' ', '_')
-        file_name = self.strip_special_chars(file_name)
+        file_name = ensure_base_name(self.strip_special_chars(file_name))
         parent_doctype = parent_doctype.replace(' ', '_')
         key = ''.join(
             random.choice(
@@ -107,14 +153,23 @@ class S3Operations(object):
         Uploads a new file to S3.
         Strips the file extension to set the content_type in metadata.
         """
-        mime_type = magic.from_file(file_path, mime=True)
+        try:
+            mime_type = magic.from_file(file_path, mime=True)
+        except Exception:
+            mime_type = None
+        content_type = (
+            mime_type
+            or mimetypes.guess_type(file_name)[0]
+            or 'application/octet-stream'
+        )
         key = self.key_generator(file_name, parent_doctype, parent_name)
-        content_type = mime_type
+        # S3 user metadata must be ASCII, so the original name is stored percent-encoded.
         extra_args = {
             "ContentType": content_type,
+            "ContentDisposition": content_disposition(file_name, 'inline'),
             "Metadata": {
                 "ContentType": content_type,
-                "file_name": file_name,
+                "file_name": quote(file_name, safe=''),
             },
         }
 
@@ -176,7 +231,7 @@ class S3Operations(object):
 
         }
         if file_name:
-            params['ResponseContentDisposition'] = 'attachment; filename="{}"'.format(file_name)
+            params['ResponseContentDisposition'] = content_disposition(file_name)
 
         url = self.S3_CLIENT.generate_presigned_url(
             'get_object',
@@ -185,6 +240,23 @@ class S3Operations(object):
         )
 
         return url
+
+    def get_file_url(self, key, file_name, is_private):
+        """
+        URL stored in the File record: the generate_file endpoint for private
+        files, the S3 object URL for public files.
+        """
+        if is_private:
+            return "/api/method/{0}?key={1}&file_name={2}".format(
+                "frappe_s3_attachment.controller.generate_file",
+                quote(key, safe='/'),
+                quote(file_name or '', safe=''),
+            )
+        return '{}/{}/{}'.format(
+            self.S3_CLIENT.meta.endpoint_url,
+            self.BUCKET,
+            quote(key, safe='/'),
+        )
 
 
 @frappe.whitelist()
@@ -229,17 +301,7 @@ def file_upload_to_s3(doc, method):
             parent_name
         )
 
-        if doc.is_private:
-            method = "frappe_s3_attachment.controller.generate_file"
-            file_url = "/api/method/{0}?key={1}&file_name={2}".format(
-                method, key, doc.file_name
-            )
-        else:
-            file_url = '{}/{}/{}'.format(
-                s3_upload.S3_CLIENT.meta.endpoint_url,
-                s3_upload.BUCKET,
-                key
-            )
+        file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
         os.remove(file_path)
         frappe.db.sql("""UPDATE `tabFile` SET file_url=%s, folder=%s,
             old_parent=%s, content_hash=%s WHERE name=%s""", (
@@ -316,15 +378,7 @@ def upload_existing_files_s3(name):
             parent_name
         )
 
-        if doc.is_private:
-            method = "frappe_s3_attachment.controller.generate_file"
-            file_url = "/api/method/{0}?key={1}".format(method, key)
-        else:
-            file_url = '{}/{}/{}'.format(
-                s3_upload.S3_CLIENT.meta.endpoint_url,
-                s3_upload.BUCKET,
-                key
-            )
+        file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
 
         # Remove file from local.
         os.remove(file_path)
