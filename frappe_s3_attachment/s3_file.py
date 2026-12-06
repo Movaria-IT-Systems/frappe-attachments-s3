@@ -3,6 +3,19 @@ from frappe.core.doctype.file.file import File
 
 
 class S3File(File):
+    def save_file_on_filesystem(self):
+        """Remember the local file this insert wrote.
+
+        Frappe writes no new file when the content matches an existing File
+        (it reuses that file's URL) or when the URL of an existing file is
+        attached again (Attach Image fields of transaction rows, amended
+        documents). file_upload_to_s3 may only delete the local file if this
+        insert wrote it, otherwise it deletes a file other records use.
+        """
+        result = super().save_file_on_filesystem()
+        self.flags.s3_written_local_file_url = self.file_url
+        return result
+
     def get_content(self, *args, **kwargs):
         """Fetch file content from S3 when the file is stored there,
         bypassing get_full_path() which can't resolve S3 API URLs."""

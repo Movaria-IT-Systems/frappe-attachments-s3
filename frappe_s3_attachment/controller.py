@@ -302,7 +302,14 @@ def file_upload_to_s3(doc, method):
         )
 
         file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
-        os.remove(file_path)
+        # Only delete the local file if this insert wrote it and no other
+        # File still points at it. A file reused because of an equal content
+        # hash, or attached again by URL, is still used by other records.
+        if (
+            doc.flags.get('s3_written_local_file_url') == path
+            and not local_file_in_use(path, doc.name)
+        ):
+            os.remove(file_path)
         frappe.db.sql("""UPDATE `tabFile` SET file_url=%s, folder=%s,
             old_parent=%s, content_hash=%s WHERE name=%s""", (
             file_url, 'Home/Attachments', 'Home/Attachments', key, doc.name))
@@ -380,8 +387,12 @@ def upload_existing_files_s3(name):
 
         file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
 
-        # Remove file from local.
-        os.remove(file_path)
+        # Remove file from local, unless another File still points at it.
+        # Note: references outside tabFile (image fields of transaction rows,
+        # print formats, letter heads) are not checked and break when the
+        # file is removed.
+        if not local_file_in_use(path, doc.name):
+            os.remove(file_path)
 
         frappe.db.sql(
             """UPDATE `tabFile` SET file_url=%s, folder=%s,
@@ -389,6 +400,17 @@ def upload_existing_files_s3(name):
             (file_url, "Home/Attachments", "Home/Attachments", key, doc.name),
         )
         frappe.db.commit()
+
+
+def local_file_in_use(file_url, file_doc_name):
+    """
+    True if a File other than file_doc_name points at the local file_url.
+    """
+    return bool(frappe.db.exists('File', {
+        'file_url': file_url,
+        'name': ('!=', file_doc_name),
+        'is_folder': 0,
+    }))
 
 
 def s3_file_regex_match(file_url):
