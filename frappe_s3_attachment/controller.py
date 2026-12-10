@@ -7,18 +7,21 @@ import random
 import re
 import string
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import boto3
 
 from botocore.client import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 import frappe
+from frappe.utils import cint
 
 
 import magic
 
+
+PRIVATE_URL_PREFIX = "/api/method/frappe_s3_attachment.controller.generate_file"
 
 _TRANSLITERATION = str.maketrans({
     'ä': 'ae', 'ö': 'oe', 'ü': 'ue',
@@ -258,6 +261,38 @@ class S3Operations(object):
             quote(key, safe='/'),
         )
 
+    def get_key(self, file_url, content_hash=None):
+        """
+        S3 key of the object a File URL in this bucket points to, None for
+        any other file. Copies made by amend have no content_hash, so the key
+        is read from the URL then.
+        """
+        if not file_url:
+            return None
+        if file_url.startswith(PRIVATE_URL_PREFIX + '?'):
+            return content_hash or parse_qs(urlparse(file_url).query).get('key', [None])[0]
+        public_prefix = self.get_file_url('', None, False)
+        if file_url.startswith(public_prefix):
+            return content_hash or unquote(file_url[len(public_prefix):]) or None
+        return None
+
+    def set_acl(self, key, is_private):
+        """
+        Set the object ACL to match is_private. Returns False if the bucket
+        does not support ACLs.
+        """
+        try:
+            self.S3_CLIENT.put_object_acl(
+                Bucket=self.BUCKET,
+                Key=key,
+                ACL='private' if is_private else 'public-read',
+            )
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') == 'AccessControlListNotSupported':
+                return False
+            raise
+        return True
+
 
 @frappe.whitelist()
 def file_upload_to_s3(doc, method):
@@ -322,24 +357,15 @@ def generate_file(key=None, file_name=None):
     Validates that the requesting user has permission to access the file.
     """
     if key:
-        # Look up the File record by content_hash to verify it exists
-        # and that the current user has permission to access it.
-        file_name_record = frappe.db.get_value(
-            'File',
-            {'content_hash': key},
-            'name'
-        )
-        if not file_name_record:
+        s3_upload = S3Operations()
+        if not get_files_for_key(s3_upload, key):
             frappe.throw(
                 frappe._("File not found."),
                 frappe.DoesNotExistError
             )
+        if not can_read_key(s3_upload, key):
+            frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
 
-        # This will raise frappe.PermissionError if the user
-        # does not have read access to this File record.
-        frappe.has_permission('File', doc=file_name_record, throw=True)
-
-        s3_upload = S3Operations()
         signed_url = s3_upload.get_url(key, file_name)
         frappe.local.response["type"] = "redirect"
         frappe.local.response["location"] = signed_url
@@ -389,6 +415,103 @@ def upload_existing_files_s3(name):
             (file_url, "Home/Attachments", "Home/Attachments", key, doc.name),
         )
         frappe.db.commit()
+
+
+def _escape_like(value):
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def get_files_for_key(s3, key, exclude=None):
+    """
+    Names of the File rows that use the S3 object `key`: rows with the key as
+    content_hash and copies that only carry it in their URL.
+    """
+    # Raw SQL because frappe.get_all escapes the backslashes of a LIKE pattern again.
+    conditions = ['content_hash = %s']
+    values = [key]
+    for key_in_url in {key, quote(key, safe='/')}:
+        private_url = '{}?key={}&'.format(PRIVATE_URL_PREFIX, key_in_url)
+        conditions += ['file_url LIKE %s', 'file_url = %s']
+        values += [_escape_like(private_url) + '%', s3.get_file_url('', None, False) + key_in_url]
+
+    return frappe.db.sql_list(
+        'SELECT name FROM `tabFile` WHERE ({}) AND name != %s'.format(' OR '.join(conditions)),
+        values + [exclude or ''],
+    )
+
+
+def can_read_key(s3, key):
+    """True if the session user may read any File row that uses the object."""
+    return any(
+        frappe.has_permission('File', 'read', doc=name)
+        for name in get_files_for_key(s3, key)
+    )
+
+
+def sync_s3_privacy(doc, method):
+    """
+    Follow a change of is_private on a File stored in S3: set the object ACL
+    and move the URL between the public object URL and generate_file.
+    Making the object private moves every row that uses it, because the
+    public URL stops working for all of them.
+    """
+    if doc.is_folder or not doc.get_doc_before_save() or not doc.has_value_changed('is_private'):
+        return
+    if not s3_file_regex_match(doc.file_url or ''):
+        return
+
+    s3 = S3Operations()
+    key = s3.get_key(doc.file_url, doc.content_hash)
+    if not key:
+        return
+
+    is_private = cint(doc.is_private)
+    try:
+        acl_set = s3.set_acl(key, is_private)
+    except (ClientError, BotoCoreError) as e:
+        frappe.log_error(
+            title="S3 ACL Error",
+            message="Key: {}\nError: {}".format(key, str(e)),
+        )
+        frappe.throw(frappe._("Could not change the S3 access of {0}.").format(doc.file_name))
+
+    if is_private:
+        for name in get_files_for_key(s3, key, exclude=doc.name):
+            row = frappe.get_doc('File', name)
+            _move_file_url(row, s3.get_file_url(key, row.file_name, True), 1)
+        _move_file_url(doc, s3.get_file_url(key, doc.file_name, True), 1)
+    elif acl_set:
+        _move_file_url(doc, s3.get_file_url(key, doc.file_name, False), 0)
+
+
+def _move_file_url(file_doc, file_url, is_private):
+    old_url = file_doc.file_url
+    if old_url == file_url and cint(file_doc.is_private) == is_private:
+        return
+
+    frappe.db.set_value(
+        'File', file_doc.name,
+        {'file_url': file_url, 'is_private': is_private},
+        update_modified=False,
+    )
+    file_doc.file_url = file_url
+    file_doc.is_private = is_private
+
+    parent_doctype = file_doc.attached_to_doctype
+    parent_name = file_doc.attached_to_name
+    if old_url == file_url or not parent_doctype or not parent_name:
+        return
+    if not frappe.db.exists(parent_doctype, parent_name):
+        return
+    if not file_doc.fetch_attached_to_field(old_url):
+        return
+    if frappe.get_meta(parent_doctype).issingle:
+        frappe.db.set_single_value(parent_doctype, file_doc.attached_to_field, file_url)
+    else:
+        frappe.db.set_value(
+            parent_doctype, parent_name, file_doc.attached_to_field, file_url,
+            update_modified=False,
+        )
 
 
 def s3_file_regex_match(file_url):
@@ -466,10 +589,9 @@ def _migrate_existing_files_job():
 
 def inline_s3_images(html):
     """Convert S3 private image URLs to inline base64 so wkhtmltopdf
-    can render them without needing a session cookie."""
+    can render them without needing a session cookie. Only images the
+    session user may read are inlined."""
     import base64
-    import mimetypes
-    from urllib.parse import parse_qs, urlparse
 
     from bs4 import BeautifulSoup
 
@@ -495,6 +617,8 @@ def inline_s3_images(html):
         try:
             if s3 is None:
                 s3 = S3Operations()
+            if not can_read_key(s3, key):
+                continue
             response = s3.read_file_from_s3(key)
             content = response["Body"].read()
             b64 = base64.b64encode(content).decode()
@@ -506,9 +630,14 @@ def inline_s3_images(html):
 
 
 def delete_from_cloud(doc, method):
-    """Delete file from s3"""
+    """Delete file from s3 unless another File row still uses the object."""
+    if doc.is_folder or not s3_file_regex_match(doc.file_url or ''):
+        return
     s3 = S3Operations()
-    s3.delete_from_s3(doc.content_hash)
+    key = s3.get_key(doc.file_url, doc.content_hash)
+    if not key or get_files_for_key(s3, key, exclude=doc.name):
+        return
+    s3.delete_from_s3(key)
 
 
 @frappe.whitelist()
