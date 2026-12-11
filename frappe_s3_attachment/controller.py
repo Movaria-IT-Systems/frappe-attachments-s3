@@ -106,23 +106,47 @@ def get_bucket_name():
 ACL_REFUSED_CODES = ('AccessControlListNotSupported', 'AccessDenied')
 
 
-def acl_refused(error):
+def s3_error_code(error):
     """
-    True if S3 refused an ACL: the bucket does not use ACLs or the request
-    is denied. upload_file wraps the ClientError in S3UploadFailedError,
-    which only keeps it as context and in its message.
+    S3 error code of a ClientError, or of the ClientError an
+    S3UploadFailedError wraps. boto3 keeps it as context, and only in the
+    message when the context is lost; the message also holds the file path
+    and key, so only the last "An error occurred (<code>)" counts.
     """
     seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, ClientError):
-            return error.response.get('Error', {}).get('Code') in ACL_REFUSED_CODES
-        if isinstance(error, S3UploadFailedError):
-            message = str(error)
-            if any('({})'.format(code) in message for code in ACL_REFUSED_CODES):
-                return True
-        error = error.__cause__ or error.__context__
-    return False
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ClientError):
+            return current.response.get('Error', {}).get('Code')
+        current = current.__cause__ or current.__context__
+    if isinstance(error, S3UploadFailedError):
+        codes = re.findall(r'An error occurred \(([A-Za-z0-9.]+)\)', str(error))
+        if codes:
+            return codes[-1]
+    return None
+
+
+def acl_refused(error):
+    """True if S3 refused an ACL: the bucket does not use ACLs or the request is denied."""
+    return s3_error_code(error) in ACL_REFUSED_CODES
+
+
+def log_acl_refused(file_name, key, error):
+    """
+    A public upload became a private object. A bucket without ACLs does
+    this for every public upload, so that only goes to the app log;
+    AccessDenied (missing s3:PutObjectAcl, Block Public Access) goes to the
+    Error Log.
+    """
+    message = "File: {}\nKey: {}\nACL: public-read\nError: {}\n" \
+        "Uploaded as a private object; the file keeps the generate_file URL.".format(
+            file_name, key, str(error)
+        )
+    if s3_error_code(error) == 'AccessControlListNotSupported':
+        frappe.logger("frappe_s3_attachment").info(message)
+    else:
+        frappe.log_error(title="S3 ACL Not Changed", message=message)
 
 
 class S3Operations(object):
@@ -253,6 +277,7 @@ class S3Operations(object):
         }
 
         public = False
+        acl_error = None
         try:
             if not is_private:
                 try:
@@ -264,17 +289,13 @@ class S3Operations(object):
                 except (ClientError, S3UploadFailedError) as e:
                     if not acl_refused(e):
                         raise
-                    frappe.log_error(
-                        title="S3 ACL Not Changed",
-                        message="File: {}\nKey: {}\nACL: public-read\nError: {}\n"
-                        "Uploaded as a private object; the file keeps the generate_file URL.".format(
-                            file_name, key, str(e)
-                        ),
-                    )
+                    acl_error = e
             if not public:
                 self.S3_CLIENT.upload_file(
                     file_path, self.BUCKET, key, ExtraArgs=extra_args
                 )
+                if acl_error is not None:
+                    log_acl_refused(file_name, key, acl_error)
 
         except Exception as e:
             frappe.log_error(
@@ -731,24 +752,37 @@ def _parse_image_src(src, public_prefix):
 
 
 @contextmanager
-def inline_images_as(user):
+def inline_images_as(users):
     """
     Decide which S3 images a PDF rendered inside this block may show with
-    the permissions of `user` instead of the session user. Used where a job
-    running as Administrator renders a print for someone else (the email
-    queue). None keeps the session user.
+    the permissions of `users` (a user or a list; each must be able to read
+    the image) instead of the session user. Used where a job running as
+    Administrator renders a print for someone else (email queue, Auto
+    Repeat). None, Administrator or an empty list keeps the session user; a
+    nested block adds its users to the outer ones.
     """
+    if isinstance(users, str):
+        users = [users]
     previous = getattr(frappe.local, "s3_inline_user", None)
-    frappe.local.s3_inline_user = user or previous
+    combined = list(previous or [])
+    for user in users or []:
+        if user and user != "Administrator" and user not in combined:
+            combined.append(user)
+    frappe.local.s3_inline_user = tuple(combined) or previous
     try:
         yield
     finally:
         frappe.local.s3_inline_user = previous
 
 
+def get_inline_users():
+    """Users whose permissions decide which S3 images a PDF may show."""
+    return getattr(frappe.local, "s3_inline_user", None) or (frappe.session.user,)
+
+
 def get_inline_user():
-    """User whose permissions decide which S3 images a PDF may show."""
-    return getattr(frappe.local, "s3_inline_user", None) or frappe.session.user
+    """The first of get_inline_users()."""
+    return get_inline_users()[0]
 
 
 def email_queue_user(queue_doc):
@@ -764,12 +798,29 @@ def email_queue_user(queue_doc):
     return owner
 
 
+def auto_repeat_users(auto_repeat):
+    """
+    Users an Auto Repeat print is rendered for: whoever created or last
+    changed the Auto Repeat or its reference document. The scheduler job
+    runs as Administrator.
+    """
+    users = [auto_repeat.get("owner"), auto_repeat.get("modified_by")]
+    if auto_repeat.get("reference_doctype") and auto_repeat.get("reference_document"):
+        reference = frappe.db.get_value(
+            auto_repeat.reference_doctype, auto_repeat.reference_document,
+            ["owner", "modified_by"], as_dict=True,
+        )
+        if reference:
+            users += [reference.owner, reference.modified_by]
+    return [user for user in users if user]
+
+
 def _can_read_key_quietly(s3, key, rows):
-    """can_read_key for get_inline_user() without the "no access" messages has_permission logs."""
+    """can_read_key for get_inline_users() without the "no access" messages has_permission logs."""
     message_log = getattr(frappe.local, "message_log", None)
     count = len(message_log) if message_log is not None else 0
     try:
-        return can_read_key(s3, key, rows=rows, user=get_inline_user())
+        return all(can_read_key(s3, key, rows=rows, user=user) for user in get_inline_users())
     finally:
         if message_log is not None:
             del message_log[count:]

@@ -34,10 +34,12 @@ Frappe app to make file upload automatically upload and read from s3.
 
 A public file is uploaded with the `public-read` ACL and served from its
 bucket URL. If the bucket refuses the ACL (ACLs disabled, Block Public
-Access, no `s3:PutObjectAcl`), the object stays private, an "S3 ACL Not
-Changed" entry goes to the Error Log, and the file keeps is_private 0 with
-the generate_file URL: every logged-in user may download it, as after
-making a file public in such a bucket.
+Access, no `s3:PutObjectAcl`), the object is uploaded private and the file
+keeps is_private 0 with the generate_file URL: every logged-in user may
+download it, as after making a file public in such a bucket. AccessDenied
+writes an "S3 ACL Not Changed" entry to the Error Log; a bucket without
+ACLs (AccessControlListNotSupported) only logs to the app log
+(`frappe_s3_attachment.log`), since every public upload hits it.
 
 #### Images in PDFs
 
@@ -62,8 +64,20 @@ are rendered later by the email job, which runs as Administrator. Their S3
 images follow the permissions of the user who queued the email, so a user
 cannot mail out (or get back as the stored PDF) images they may not read.
 Emails queued by Administrator, such as scheduled notifications, keep all
-images. Other background jobs a user starts (e.g. multi-document PDF
-downloads) already run as that user.
+images. Emails queued by Guest (a notification with print triggered by a
+web form or portal submission) only get private S3 images Guest may read,
+i.e. placeholders, even for internal recipients. Auto Repeat notifications
+(daily scheduler job) show only images that every user who created or
+last changed the Auto Repeat or its reference document may read; earlier
+editors are not checked. Other background
+jobs a user starts (e.g. multi-document PDF downloads) already run as that
+user.
+
+These patches of Frappe are applied when the app is imported and, through
+the `before_request` and `before_job` hooks, in every request and
+background job (with developer_mode off nothing else imports the app in a
+forked worker job). After an update that changes hooks.py run
+`bench clear-cache` and restart the workers.
 
 Not covered: the letter head and print-format header/footer (Frappe moves
 them into separate files that wkhtmltopdf fetches itself), CSS `url()`

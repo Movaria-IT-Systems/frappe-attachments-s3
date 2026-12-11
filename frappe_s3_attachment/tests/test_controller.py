@@ -593,6 +593,91 @@ class TestS3Controller(FrappeTestCase):
         self.assertTrue(attachments[0]["fcontent"].startswith(b"%PDF"))
         self.client.get_object.assert_called_once_with(Bucket="bucket", Key=KEY)
 
+    def test_overrides_are_applied_by_request_and_job_hooks(self):
+        """With developer_mode off, hooks come from the cache and a forked RQ
+        job never imports this app before it renders a print (review
+        finding): the before_job and before_request hooks apply the patches."""
+        import frappe.utils.pdf as pdf
+        from functools import cached_property
+
+        from frappe.automation.doctype.auto_repeat.auto_repeat import AutoRepeat
+        from frappe.email.doctype.email_queue.email_queue import SendMailContext
+
+        from frappe_s3_attachment import overrides
+
+        stock_attachments = cached_property(lambda self: [])
+        stock_attachments.__set_name__(SendMailContext, "attachments")
+        with patch.object(pdf, "inline_private_images", lambda html: html), patch.object(
+            SendMailContext, "attachments", stock_attachments
+        ), patch.object(AutoRepeat, "send_notification", lambda self, new_doc: None):
+            self.assertFalse(overrides.is_applied())
+            for hook in ("before_job", "before_request"):
+                self.assertIn("frappe_s3_attachment.overrides.apply", frappe.get_hooks(hook))
+            for task in frappe.get_hooks("before_job"):
+                frappe.call(task, method="x", kwargs={}, transaction_type="job")
+            self.assertTrue(overrides.is_applied())
+
+            # idempotent: a second call does not wrap again
+            patched = (pdf.inline_private_images, SendMailContext.attachments, AutoRepeat.send_notification)
+            for task in frappe.get_hooks("before_request"):
+                frappe.call(task)
+            self.assertEqual(
+                patched, (pdf.inline_private_images, SendMailContext.attachments, AutoRepeat.send_notification)
+            )
+        self.assertTrue(overrides.is_applied())
+
+    def test_auto_repeat_print_shows_only_images_its_users_may_read(self):
+        """The daily Auto Repeat job prints as Administrator; S3 images follow
+        the users of the Auto Repeat and its reference document."""
+        self._file(private_url(), KEY)
+        html = '<p><img src="{}"></p>'.format(private_url().replace("&", "&amp;"))
+        seen = []
+
+        def fake_attach_print(*args, **kwargs):
+            seen.append(controller.get_inline_users())
+            from frappe.utils.pdf import inline_private_images
+
+            return {"fname": "x.pdf", "fcontent": inline_private_images(html)}
+
+        def notify(owner, reference):
+            auto_repeat = frappe.get_doc(
+                {
+                    "doctype": "Auto Repeat",
+                    "reference_doctype": "ToDo",
+                    "reference_document": reference.name,
+                    "owner": owner,
+                    "modified_by": owner,
+                    "recipients": "zztest@example.com",
+                }
+            )
+            sent = MagicMock()
+            with patch.object(frappe, "attach_print", side_effect=fake_attach_print), patch(
+                "frappe.automation.doctype.auto_repeat.auto_repeat.make", sent
+            ):
+                auto_repeat.send_notification(reference)
+            return sent.call_args.kwargs["attachments"][0]["fcontent"]
+
+        frappe.set_user("Administrator")
+        self.assertIn(controller.PLACEHOLDER_IMAGE, notify(DESK_USER, self.todo))
+        self.client.get_object.assert_not_called()
+        # a reference document a user without access last changed
+        self.todo.db_set("modified_by", DESK_USER, update_modified=False)
+        self.assertIn(controller.PLACEHOLDER_IMAGE, notify("Administrator", self.todo))
+        self.todo.db_set("modified_by", "Administrator", update_modified=False)
+        self.assertIn("data:image/png;base64,UE5HREFUQQ==", notify("Administrator", self.todo))
+
+        self.assertEqual(seen, [(DESK_USER,), (DESK_USER,), ("Administrator",)])
+        self.assertIsNone(getattr(frappe.local, "s3_inline_user", None))
+
+    def test_inline_images_as_several_users_and_nested(self):
+        with controller.inline_images_as(["Administrator", DESK_USER, None]):
+            self.assertEqual(controller.get_inline_users(), (DESK_USER,))
+            with controller.inline_images_as(PORTAL_USER):
+                self.assertEqual(controller.get_inline_users(), (DESK_USER, PORTAL_USER))
+            with controller.inline_images_as(None):
+                self.assertEqual(controller.get_inline_users(), (DESK_USER,))
+        self.assertEqual(controller.get_inline_users(), ("Administrator",))
+
     def _toggle(self, file_doc, is_private):
         file_doc = frappe.get_doc("File", file_doc.name)
         file_doc._doc_before_save = copy.deepcopy(file_doc)
@@ -723,12 +808,15 @@ class TestS3Controller(FrappeTestCase):
         """A bucket that refuses public-read gets a private object; the bucket
         URL would answer 403 for everyone (live finding), so the row keeps
         is_private 0 with the generate_file URL, like a privacy toggle."""
-        for error in (
-            S3UploadFailedError(
-                "Failed to upload x to bucket/key: An error occurred (AccessControlListNotSupported) "
-                "when calling the PutObject operation: The bucket does not allow ACLs"
+        for error, error_log in (
+            (
+                S3UploadFailedError(
+                    "Failed to upload x to bucket/key: An error occurred (AccessControlListNotSupported) "
+                    "when calling the PutObject operation: The bucket does not allow ACLs"
+                ),
+                False,
             ),
-            ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject"),
+            (ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject"), True),
         ):
             self.client.upload_file.reset_mock()
             self.client.upload_file.side_effect = [error, None]
@@ -738,8 +826,52 @@ class TestS3Controller(FrappeTestCase):
             self.assertEqual(doc.file_url, private_url(doc.content_hash, "public.png"))
             self.assertEqual(self.client.upload_file.call_count, 2)
             self.assertNotIn("ACL", self.client.upload_file.call_args.kwargs["ExtraArgs"])
-            frappe.log_error.assert_called_once()
-            self.assertEqual(frappe.log_error.call_args.kwargs["title"], "S3 ACL Not Changed")
+            # a bucket without ACLs refuses every public upload: app log only
+            if error_log:
+                frappe.log_error.assert_called_once()
+                self.assertEqual(frappe.log_error.call_args.kwargs["title"], "S3 ACL Not Changed")
+            else:
+                frappe.log_error.assert_not_called()
+
+    def test_acl_refused_private_retry_failure_is_an_upload_error(self):
+        """S3 ACL Not Changed is only logged once the private object exists."""
+        denied = ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+        self.client.upload_file.side_effect = [denied, denied]
+        with self.assertRaises(ClientError):
+            self._upload(None, "public.png", is_private=0)
+        self.assertEqual(
+            [c.kwargs["title"] for c in frappe.log_error.call_args_list], ["S3 Upload Error"]
+        )
+
+    def test_acl_refused_reads_the_s3_error_not_the_file_name(self):
+        """The S3UploadFailedError message holds the file path and key; an
+        upload error of a file named "(AccessDenied)" is no ACL refusal."""
+        try:
+            try:
+                raise ClientError({"Error": {"Code": "InternalError"}}, "PutObject")
+            except ClientError as e:
+                raise S3UploadFailedError(
+                    "Failed to upload /tmp/x (AccessDenied).png to bucket/x (AccessDenied).png: {}".format(e)
+                )
+        except S3UploadFailedError as e:
+            chained = e
+        self.assertFalse(controller.acl_refused(chained))
+        self.assertFalse(
+            controller.acl_refused(
+                S3UploadFailedError(
+                    "Failed to upload An error occurred (AccessDenied).png to bucket/key: "
+                    "An error occurred (SlowDown) when calling the PutObject operation"
+                )
+            )
+        )
+        self.assertTrue(
+            controller.acl_refused(
+                S3UploadFailedError(
+                    "Failed to upload x (y).png to bucket/key: An error occurred "
+                    "(AccessControlListNotSupported) when calling the PutObject operation"
+                )
+            )
+        )
 
     def test_unexpected_upload_error_is_not_swallowed(self):
         """Only a refused ACL falls back to a private object."""
