@@ -3,15 +3,17 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import quote, unquote
 
 import frappe
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from frappe.tests.utils import FrappeTestCase
 
 from frappe_s3_attachment import controller
+from frappe_s3_attachment.patches import set_s3_content_hash
 from frappe_s3_attachment.s3_file import S3File
 
 ENDPOINT = "https://s3.eu-central-1.amazonaws.com"
 KEY = "dms/2026/05/01/ToDo/AB12CD34_Bericht_Maerz.png"
 FILE_NAME = "Bericht März.png"
+ODD_NAME = "ZZTEST a&b #c +d %e 😀.png"
 PORTAL_USER = "test-bench-visitor@example.com"
 DESK_USER = "test1@example.com"
 
@@ -42,9 +44,14 @@ class TestS3Controller(FrappeTestCase):
             s3.BUCKET = "bucket"
             s3.folder_name = "dms"
 
-        patcher = patch.object(controller.S3Operations, "__init__", fake_init)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (
+            patch.object(controller.S3Operations, "__init__", fake_init),
+            patch.object(controller, "get_bucket_name", return_value="bucket"),
+            # Error Log rows are written outside the test transaction
+            patch.object(frappe, "log_error"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(frappe.db.rollback)
         self.addCleanup(frappe.set_user, "Administrator")
 
@@ -78,27 +85,49 @@ class TestS3Controller(FrappeTestCase):
     def _s3(self):
         return controller.S3Operations()
 
+    def _insert_file(self, file_url, file_name=None, parent=None, ignore_permissions=False):
+        """Insert a File row the way upload_file and the REST API do."""
+        values = {"doctype": "File", "file_url": file_url, "is_private": 1}
+        if file_name:
+            values["file_name"] = file_name
+        if parent:
+            values.update(attached_to_doctype=parent.doctype, attached_to_name=parent.name)
+        return frappe.get_doc(values).insert(ignore_permissions=ignore_permissions)
+
     def test_get_key(self):
         s3 = self._s3()
-        self.assertEqual(s3.get_key(private_url(), KEY), KEY)
-        self.assertEqual(s3.get_key(private_url(), None), KEY)
-        self.assertEqual(s3.get_key(public_url(), None), KEY)
-        self.assertIsNone(s3.get_key("https://example.com/bucket/" + KEY, None))
-        self.assertIsNone(s3.get_key("/private/files/x.png", "0123abcd"))
+        self.assertEqual(s3.get_key(private_url()), KEY)
+        self.assertEqual(s3.get_key(unquote(private_url(file_name=ODD_NAME))), KEY)
+        self.assertEqual(s3.get_key(controller.PRIVATE_URL_PREFIX + "?key=" + KEY), KEY)
+        self.assertEqual(s3.get_key(public_url()), KEY)
+        self.assertIsNone(s3.get_key("https://example.com/bucket/" + KEY))
+        self.assertIsNone(s3.get_key("/private/files/x.png"))
+
+    def test_parse_private_url(self):
+        self.assertEqual(controller.parse_private_url(private_url(file_name=ODD_NAME)), (KEY, ODD_NAME))
+        # copies stored by Frappe's before_insert are unquoted
+        self.assertEqual(controller.parse_private_url(unquote(private_url(file_name=ODD_NAME))), (KEY, ODD_NAME))
+        self.assertEqual(controller.parse_private_url(controller.PRIVATE_URL_PREFIX + "?key=" + KEY), (KEY, None))
+        self.assertEqual(controller.parse_private_url("/private/files/x.png"), (None, None))
 
     def test_files_for_key_include_copies_and_escape_wildcards(self):
         original = self._file(private_url(), KEY)
         attachment_copy = self._file(private_url(), KEY)
         amend_copy = self._file(unquote(private_url()), None)
         public_copy = self._file(public_url(), None, is_private=0)
+        old_format = self._file(controller.PRIVATE_URL_PREFIX + "?key=" + KEY, KEY)
         other_key = KEY.replace("CD34_", "CD34x")
         self._file(private_url(other_key), None)
+        # LIKE ignores case; a key that differs only in case is another object
+        self._file(private_url(KEY.replace("AB12CD34", "ab12cd34")), None)
 
         names = controller.get_files_for_key(self._s3(), KEY)
-        self.assertCountEqual(names, [original.name, attachment_copy.name, amend_copy.name, public_copy.name])
+        self.assertCountEqual(
+            names, [original.name, attachment_copy.name, amend_copy.name, public_copy.name, old_format.name]
+        )
         self.assertCountEqual(
             controller.get_files_for_key(self._s3(), KEY, exclude=original.name),
-            [attachment_copy.name, amend_copy.name, public_copy.name],
+            [attachment_copy.name, amend_copy.name, public_copy.name, old_format.name],
         )
 
     def test_deleting_copy_keeps_object(self):
@@ -129,7 +158,12 @@ class TestS3Controller(FrappeTestCase):
         controller.delete_from_cloud(folder, "on_trash")
         self.client.delete_object.assert_not_called()
 
-    def test_generate_file_checks_permission_on_all_rows(self):
+    def _generate_file(self, file_name=FILE_NAME):
+        frappe.local.response = frappe._dict()
+        controller.generate_file(KEY, file_name)
+        return frappe.local.response.location
+
+    def test_generate_file_checks_permission_on_rows_with_the_object(self):
         self._file(private_url(), KEY)
 
         frappe.set_user(PORTAL_USER)
@@ -141,11 +175,162 @@ class TestS3Controller(FrappeTestCase):
             controller.generate_file(KEY, FILE_NAME)
 
         frappe.set_user("Administrator")
-        self._file(unquote(private_url()), None, parent=self.desk_todo)
+        self._file(unquote(private_url()), KEY, parent=self.desk_todo)
         frappe.set_user(DESK_USER)
-        frappe.local.response = frappe._dict()
-        controller.generate_file(KEY, FILE_NAME)
-        self.assertEqual(frappe.local.response.location, "https://signed.example.com/object")
+        self.assertEqual(self._generate_file(), "https://signed.example.com/object")
+
+    def test_generate_file_not_found(self):
+        with self.assertRaises(frappe.DoesNotExistError):
+            controller.generate_file(KEY, FILE_NAME)
+
+    def test_pointer_row_grants_no_access(self):
+        """A row that only points its URL at the key (content_hash empty) is not
+        enough, even for its owner (finding N1)."""
+        self._file(private_url(), KEY)
+        frappe.set_user(DESK_USER)
+        pointer = self._file(private_url(file_name="ZZTEST-bypass.png"), None, parent=self.desk_todo)
+        frappe.db.set_value("File", pointer.name, "owner", DESK_USER)
+
+        for user in (DESK_USER, PORTAL_USER):
+            frappe.set_user(user)
+            with self.assertRaises(frappe.PermissionError):
+                controller.generate_file(KEY, "ZZTEST-bypass.png")
+            html = '<img src="{}">'.format(private_url(file_name="ZZTEST-bypass.png"))
+            self.assertNotIn("data:image", controller.inline_s3_images(html))
+
+        frappe.set_user(DESK_USER)
+        with self.assertRaises(frappe.PermissionError):
+            frappe.get_doc("File", pointer.name).get_content()
+        self.client.get_object.assert_not_called()
+
+    def test_user_without_read_cannot_insert_pointer_row(self):
+        self._file(private_url(), KEY)
+        for user in (DESK_USER, PORTAL_USER):
+            frappe.set_user(user)
+            for file_url in (
+                private_url(file_name="ZZTEST-bypass.png"),
+                unquote(private_url(file_name="ZZTEST bypass.png")),
+                controller.PRIVATE_URL_PREFIX + "?key=" + KEY,
+                public_url(),
+            ):
+                with self.assertRaises(frappe.PermissionError):
+                    self._insert_file(file_url, "ZZTEST-bypass.png")
+        frappe.set_user("Administrator")
+        self.assertEqual(len(controller.get_files_for_key(self._s3(), KEY)), 1)
+
+    def test_user_without_read_cannot_point_own_row_at_key(self):
+        self._file(private_url(), KEY)
+        frappe.set_user(DESK_USER)
+        own = self._file(private_url(KEY.replace("CD34_", "CD35_"), "mine.png"), None, parent=self.desk_todo)
+        frappe.db.set_value("File", own.name, "owner", DESK_USER)
+        own = frappe.get_doc("File", own.name)
+        own.file_url = private_url(file_name="mine.png")
+        with self.assertRaises(frappe.PermissionError):
+            own.save()
+
+    def test_saving_pointer_row_cannot_set_content_hash(self):
+        self._file(private_url(), KEY)
+        pointer = self._file(private_url(file_name="ZZTEST-bypass.png"), None, parent=self.desk_todo)
+        frappe.db.set_value("File", pointer.name, "owner", DESK_USER)
+        frappe.set_user(DESK_USER)
+        pointer = frappe.get_doc("File", pointer.name)
+        pointer.content_hash = KEY
+        pointer.save()
+        self.assertIsNone(frappe.db.get_value("File", pointer.name, "content_hash"))
+
+    def test_saving_upload_keeps_content_hash(self):
+        """Frappe clears content_hash of remote files on save; the upload must keep it."""
+        original = self._file(private_url(), KEY, parent=self.desk_todo)
+        frappe.set_user(DESK_USER)
+        original = frappe.get_doc("File", original.name)
+        original.file_name = "Bericht April.png"
+        original.save()
+        self.assertEqual(frappe.db.get_value("File", original.name, "content_hash"), KEY)
+        self.assertEqual(self._generate_file(), "https://signed.example.com/object")
+
+    def test_reader_can_copy_and_copy_grants_access(self):
+        """Attach existing / upload_file(file_url=...) by a user who can read the file."""
+        self._file(private_url(), KEY, parent=self.desk_todo)
+        frappe.set_user(DESK_USER)
+        attachment_copy = self._insert_file(unquote(private_url()), FILE_NAME, parent=self.desk_todo)
+        self.assertEqual(attachment_copy.content_hash, KEY)
+        self.assertEqual(attachment_copy.file_url, private_url())
+        self.assertEqual(attachment_copy.is_private, 1)
+
+        # the copy alone carries the object for its readers
+        frappe.set_user("Administrator")
+        frappe.db.set_value("File", attachment_copy.name, "attached_to_name", self.desk_todo.name)
+        frappe.db.delete("File", {"content_hash": KEY, "name": ("!=", attachment_copy.name)})
+        frappe.set_user(DESK_USER)
+        self.assertEqual(self._generate_file(), "https://signed.example.com/object")
+
+    def test_create_attachment_copy_and_amend_copy(self):
+        original = self._file(private_url(file_name=ODD_NAME), KEY, file_name=ODD_NAME)
+        attachment_copy = frappe.get_doc("File", original.name).create_attachment_copy("ToDo", self.desk_todo.name)
+        # Document.copy_attachments_from_amended_from
+        amend_copy = frappe.get_doc(
+            {
+                "doctype": "File",
+                "file_url": original.file_url,
+                "file_name": original.file_name,
+                "attached_to_doctype": "ToDo",
+                "attached_to_name": self.desk_todo.name,
+                "folder": "Home/Attachments",
+                "is_private": 1,
+            }
+        )
+        amend_copy.save()
+        for row in (attachment_copy, amend_copy):
+            row = frappe.db.get_value("File", row.name, ["file_url", "file_name", "content_hash", "is_private"], as_dict=True)
+            self.assertEqual(row, {"file_url": private_url(file_name=ODD_NAME), "file_name": ODD_NAME, "content_hash": KEY, "is_private": 1})
+
+        frappe.set_user(DESK_USER)
+        self.assertEqual(self._generate_file(ODD_NAME), "https://signed.example.com/object")
+
+    def test_copy_from_url_keeps_quoted_url_and_name(self):
+        """upload_file(file_url=...) without a file name, for names with & # + %."""
+        self._file(private_url(file_name=ODD_NAME), KEY, file_name=ODD_NAME)
+        for file_url in (private_url(file_name=ODD_NAME), unquote(private_url(file_name=ODD_NAME))):
+            attachment_copy = self._insert_file(file_url, parent=self.desk_todo)
+            self.assertEqual(attachment_copy.file_name, ODD_NAME)
+            self.assertEqual(attachment_copy.file_url, private_url(file_name=ODD_NAME))
+            self.assertEqual(frappe.db.get_value("File", attachment_copy.name, "file_url"), private_url(file_name=ODD_NAME))
+            self.assertEqual(attachment_copy.file_type, "PNG")
+
+    def test_system_copy_without_read_stays_a_pointer(self):
+        """Code that inserts with ignore_permissions is not refused, but the row grants nothing."""
+        self._file(private_url(), KEY)
+        frappe.set_user(DESK_USER)
+        pointer = self._insert_file(private_url(file_name="x.png"), "x.png", ignore_permissions=True)
+        self.assertIsNone(pointer.content_hash)
+        with self.assertRaises(frappe.PermissionError):
+            controller.generate_file(KEY, "x.png")
+
+        frappe.set_user("Guest")
+        with self.assertRaises(frappe.PermissionError):
+            self._insert_file(private_url(file_name="y.png"), "y.png", ignore_permissions=True)
+
+    def test_patch_restores_content_hash(self):
+        upload_without_hash = self._file(private_url(), None)
+        other_key = KEY.replace("CD34_", "CD35_")
+        self._file(private_url(other_key), other_key)
+        readable_copy = self._file(private_url(other_key), None, parent=self.desk_todo)
+        unreadable_copy = self._file(private_url(other_key), None, parent=self.desk_todo)
+        frappe.db.set_value("File", readable_copy.name, "owner", "Administrator")
+        frappe.db.set_value("File", unreadable_copy.name, "owner", PORTAL_USER)
+
+        set_s3_content_hash.execute()
+        set_s3_content_hash.execute()
+
+        hashes = dict(frappe.get_all(
+            "File",
+            filters={"name": ("in", [upload_without_hash.name, readable_copy.name, unreadable_copy.name])},
+            fields=["name", "content_hash"],
+            as_list=True,
+        ))
+        self.assertEqual(hashes[upload_without_hash.name], KEY)
+        self.assertEqual(hashes[readable_copy.name], other_key)
+        self.assertIsNone(hashes[unreadable_copy.name])
 
     def test_inline_only_readable_images(self):
         self._file(private_url(), KEY)
@@ -158,6 +343,9 @@ class TestS3Controller(FrappeTestCase):
         frappe.set_user("Administrator")
         self.assertIn("data:image/png;base64,UE5HREFUQQ==", controller.inline_s3_images(html))
         self.client.get_object.assert_called_once_with(Bucket="bucket", Key=KEY)
+
+        html = '<img src="https://erp.example.com{}">'.format(private_url(file_name=ODD_NAME))
+        self.assertIn("data:image/png;base64,UE5HREFUQQ==", controller.inline_s3_images(html))
 
     def _toggle(self, file_doc, is_private):
         file_doc = frappe.get_doc("File", file_doc.name)
@@ -188,20 +376,46 @@ class TestS3Controller(FrappeTestCase):
         self.assertEqual(frappe.db.get_value("File", original.name, "file_url"), public_url())
 
     def test_making_public_without_acl_support_keeps_private_url(self):
-        original = self._file(private_url(), KEY)
-        self.client.put_object_acl.side_effect = ClientError(
-            {"Error": {"Code": "AccessControlListNotSupported"}}, "PutObjectAcl"
-        )
-        self._toggle(original, 0)
-        row = frappe.db.get_value("File", original.name, ["file_url", "is_private"], as_dict=True)
-        self.assertEqual((row.file_url, row.is_private), (private_url(), 0))
+        for code in ("AccessControlListNotSupported", "AccessDenied"):
+            original = self._file(private_url(), KEY)
+            self.client.put_object_acl.side_effect = ClientError({"Error": {"Code": code}}, "PutObjectAcl")
+            self._toggle(original, 0)
+            row = frappe.db.get_value("File", original.name, ["file_url", "is_private"], as_dict=True)
+            self.assertEqual((row.file_url, row.is_private), (private_url(), 0))
+            frappe.db.delete("File", original.name)
 
-    def test_acl_error_blocks_making_private(self):
-        original = self._file(public_url(), KEY, is_private=0)
-        self.client.put_object_acl.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "PutObjectAcl")
-        with self.assertRaises(frappe.ValidationError):
+    def test_acl_error_does_not_block_making_private(self):
+        """Without s3:PutObjectAcl the file still moves to the private URL."""
+        for error in (
+            ClientError({"Error": {"Code": "AccessDenied"}}, "PutObjectAcl"),
+            EndpointConnectionError(endpoint_url=ENDPOINT),
+        ):
+            original = self._file(public_url(), KEY, is_private=0)
+            self.client.put_object_acl.side_effect = error
+            frappe.log_error.reset_mock()
             self._toggle(original, 1)
+            row = frappe.db.get_value("File", original.name, ["file_url", "is_private"], as_dict=True)
+            self.assertEqual((row.file_url, row.is_private), (private_url(), 1))
+            frappe.log_error.assert_called_once()
+            frappe.db.delete("File", original.name)
+
+    def test_unexpected_acl_error_blocks_making_public(self):
+        original = self._file(private_url(), KEY)
+        self.client.put_object_acl.side_effect = ClientError({"Error": {"Code": "InternalError"}}, "PutObjectAcl")
+        with self.assertRaises(frappe.ValidationError):
+            self._toggle(original, 0)
+
+    def test_pointer_row_cannot_change_acl_or_other_rows(self):
+        original = self._file(public_url(), KEY, is_private=0)
+        pointer = self._file(public_url(), None, is_private=0)
+        self._toggle(pointer, 1)
+        self.client.put_object_acl.assert_not_called()
         self.assertEqual(frappe.db.get_value("File", original.name, "file_url"), public_url())
+
+        pointer = self._file(private_url(), None)
+        self._toggle(pointer, 0)
+        self.client.put_object_acl.assert_not_called()
+        self.assertEqual(frappe.db.get_value("File", pointer.name, "file_url"), private_url())
 
     def test_toggle_ignores_local_files_and_inserts(self):
         local = self._file("/private/files/local.png", "0123abcd")
@@ -224,3 +438,27 @@ class TestS3Controller(FrappeTestCase):
         local = S3File({"doctype": "File", "file_url": "/files/x.png"})
         local.set_is_private()
         self.assertEqual(local.is_private, 0)
+
+    def _upload(self, attached_to_field, file_name):
+        contact = frappe.get_doc({"doctype": "Contact", "first_name": "ZZTEST S3", "image": "/files/old.png"})
+        contact.name = "ZZTEST-" + frappe.generate_hash(length=8)
+        contact.db_insert()
+        local_name = "zztest-{}-{}".format(frappe.generate_hash(length=6), file_name)
+        with open(frappe.get_site_path("private", "files", local_name), "wb") as f:
+            f.write(b"data")
+        doc = frappe._dict(
+            name="ZZTEST-none", is_folder=0, is_private=1, file_name=file_name,
+            file_url="/private/files/" + local_name,
+            attached_to_doctype="Contact", attached_to_name=contact.name, attached_to_field=attached_to_field,
+        )
+        with patch.object(frappe.db, "commit"):
+            controller.file_upload_to_s3(doc, "after_insert")
+        return frappe.db.get_value("Contact", contact.name, "image"), doc
+
+    def test_upload_sets_image_field_only_for_that_field(self):
+        image, doc = self._upload(None, "datasheet.pdf")
+        self.assertEqual(image, "/files/old.png")
+        self.assertTrue(doc.file_url.startswith(controller.PRIVATE_URL_PREFIX))
+
+        image, doc = self._upload("image", "photo.png")
+        self.assertEqual(image, doc.file_url)

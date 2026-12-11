@@ -62,6 +62,45 @@ def content_disposition(file_name, disposition='attachment'):
     )
 
 
+def private_file_url(key, file_name):
+    """URL of the generate_file endpoint for an object, with key and name quoted."""
+    return "{}?key={}&file_name={}".format(
+        PRIVATE_URL_PREFIX,
+        quote(key, safe='/'),
+        quote(file_name or '', safe=''),
+    )
+
+
+def parse_private_url(file_url):
+    """
+    (key, file_name) of a generate_file URL, (None, None) for any other URL.
+    Also reads URLs stored unquoted (older copies), where the file name may
+    contain & # + or %, and old URLs without a file name.
+    """
+    if not file_url or not file_url.startswith(PRIVATE_URL_PREFIX + '?'):
+        return None, None
+    query = file_url[len(PRIVATE_URL_PREFIX) + 1:]
+    if query.startswith('key='):
+        key, sep, file_name = query[len('key='):].partition('&file_name=')
+        return unquote(key) or None, unquote(file_name) if sep else None
+    params = parse_qs(urlparse(file_url).query)
+    return params.get('key', [None])[0], params.get('file_name', [None])[0]
+
+
+def key_from_url(file_url, public_prefix=None):
+    """S3 key a private or (with public_prefix) public File URL points to."""
+    key, _ = parse_private_url(file_url)
+    if key:
+        return key
+    if public_prefix and file_url and file_url.startswith(public_prefix):
+        return unquote(file_url[len(public_prefix):]) or None
+    return None
+
+
+def get_bucket_name():
+    return frappe.db.get_single_value('S3 File Attachment', 'bucket_name')
+
+
 class S3Operations(object):
 
     def __init__(self):
@@ -250,36 +289,28 @@ class S3Operations(object):
         files, the S3 object URL for public files.
         """
         if is_private:
-            return "/api/method/{0}?key={1}&file_name={2}".format(
-                "frappe_s3_attachment.controller.generate_file",
-                quote(key, safe='/'),
-                quote(file_name or '', safe=''),
-            )
+            return private_file_url(key, file_name)
         return '{}/{}/{}'.format(
             self.S3_CLIENT.meta.endpoint_url,
             self.BUCKET,
             quote(key, safe='/'),
         )
 
-    def get_key(self, file_url, content_hash=None):
+    def get_public_prefix(self):
+        return self.get_file_url('', None, False)
+
+    def get_key(self, file_url):
         """
         S3 key of the object a File URL in this bucket points to, None for
-        any other file. Copies made by amend have no content_hash, so the key
-        is read from the URL then.
+        any other file. The URL is what gets served, so it decides.
         """
-        if not file_url:
-            return None
-        if file_url.startswith(PRIVATE_URL_PREFIX + '?'):
-            return content_hash or parse_qs(urlparse(file_url).query).get('key', [None])[0]
-        public_prefix = self.get_file_url('', None, False)
-        if file_url.startswith(public_prefix):
-            return content_hash or unquote(file_url[len(public_prefix):]) or None
-        return None
+        return key_from_url(file_url, self.get_public_prefix())
 
     def set_acl(self, key, is_private):
         """
-        Set the object ACL to match is_private. Returns False if the bucket
-        does not support ACLs.
+        Set the object ACL to match is_private. Returns False if ACLs cannot be
+        changed: the bucket does not use them (bucket owner enforced), or S3
+        refuses (no s3:PutObjectAcl permission, Block Public Access).
         """
         try:
             self.S3_CLIENT.put_object_acl(
@@ -288,7 +319,15 @@ class S3Operations(object):
                 ACL='private' if is_private else 'public-read',
             )
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == 'AccessControlListNotSupported':
+            code = e.response.get('Error', {}).get('Code')
+            if code in ('AccessControlListNotSupported', 'AccessDenied'):
+                if code == 'AccessDenied':
+                    frappe.log_error(
+                        title="S3 ACL Not Changed",
+                        message="Key: {}\nACL: {}\nError: {}".format(
+                            key, 'private' if is_private else 'public-read', str(e)
+                        ),
+                    )
                 return False
             raise
         return True
@@ -343,9 +382,15 @@ def file_upload_to_s3(doc, method):
             file_url, 'Home/Attachments', 'Home/Attachments', key, doc.name))
 
         doc.file_url = file_url
+        doc.content_hash = key
 
-        if parent_doctype and frappe.get_meta(parent_doctype).get('image_field'):
-            frappe.db.set_value(parent_doctype, parent_name, frappe.get_meta(parent_doctype).get('image_field'), file_url)
+        # Only an upload for the image field itself is the new image; other
+        # attachments (a datasheet PDF on an Item) must not replace it.
+        image_field = frappe.get_meta(parent_doctype).get('image_field')
+        if parent_name and image_field and doc.attached_to_field == image_field:
+            frappe.db.set_value(
+                parent_doctype, parent_name, image_field, file_url, update_modified=False
+            )
 
         frappe.db.commit()
 
@@ -358,12 +403,13 @@ def generate_file(key=None, file_name=None):
     """
     if key:
         s3_upload = S3Operations()
-        if not get_files_for_key(s3_upload, key):
+        rows = get_file_rows_for_key(key, s3_upload.get_public_prefix())
+        if not rows:
             frappe.throw(
                 frappe._("File not found."),
                 frappe.DoesNotExistError
             )
-        if not can_read_key(s3_upload, key):
+        if not can_read_key(s3_upload, key, rows=rows):
             frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
 
         signed_url = s3_upload.get_url(key, file_name)
@@ -421,30 +467,55 @@ def _escape_like(value):
     return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
-def get_files_for_key(s3, key, exclude=None):
+def get_file_rows_for_key(key, public_prefix=None):
     """
-    Names of the File rows that use the S3 object `key`: rows with the key as
-    content_hash and copies that only carry it in their URL.
+    File rows (name, file_url, content_hash) whose URL points at the S3 object
+    `key`. One lookup on the file_url index; the exact key is compared here
+    because LIKE ignores case.
     """
     # Raw SQL because frappe.get_all escapes the backslashes of a LIKE pattern again.
-    conditions = ['content_hash = %s']
-    values = [key]
+    conditions, values = [], []
     for key_in_url in {key, quote(key, safe='/')}:
-        private_url = '{}?key={}&'.format(PRIVATE_URL_PREFIX, key_in_url)
+        private_url = '{}?key={}'.format(PRIVATE_URL_PREFIX, key_in_url)
         conditions += ['file_url LIKE %s', 'file_url = %s']
-        values += [_escape_like(private_url) + '%', s3.get_file_url('', None, False) + key_in_url]
+        values += [_escape_like(private_url + '&') + '%', private_url]
+        if public_prefix:
+            conditions.append('file_url = %s')
+            values.append(public_prefix + key_in_url)
 
-    return frappe.db.sql_list(
-        'SELECT name FROM `tabFile` WHERE ({}) AND name != %s'.format(' OR '.join(conditions)),
-        values + [exclude or ''],
+    rows = frappe.db.sql(
+        'SELECT name, file_url, content_hash FROM `tabFile` WHERE {}'.format(' OR '.join(conditions)),
+        values,
+        as_dict=True,
     )
+    return [row for row in rows if key_from_url(row.file_url, public_prefix) == key]
 
 
-def can_read_key(s3, key):
-    """True if the session user may read any File row that uses the object."""
+def is_trusted_row(row, key):
+    """
+    A row that carries the object: the upload itself or a copy the app
+    created for a user who could read the object, both with the key as
+    content_hash. A row that only points its URL at the key grants nothing.
+    """
+    return bool(key) and row.content_hash == key
+
+
+def get_files_for_key(s3, key, exclude=None):
+    """Names of all File rows that use the S3 object `key`, copies included."""
+    return [
+        row.name for row in get_file_rows_for_key(key, s3.get_public_prefix())
+        if row.name != exclude
+    ]
+
+
+def can_read_key(s3, key, exclude=None, rows=None):
+    """True if the session user may read a File row that carries the object."""
+    if rows is None:
+        rows = get_file_rows_for_key(key, s3.get_public_prefix())
     return any(
-        frappe.has_permission('File', 'read', doc=name)
-        for name in get_files_for_key(s3, key)
+        frappe.has_permission('File', 'read', doc=row.name)
+        for row in rows
+        if row.name != exclude and is_trusted_row(row, key)
     )
 
 
@@ -453,7 +524,8 @@ def sync_s3_privacy(doc, method):
     Follow a change of is_private on a File stored in S3: set the object ACL
     and move the URL between the public object URL and generate_file.
     Making the object private moves every row that uses it, because the
-    public URL stops working for all of them.
+    public URL stops working for all of them. Only a row that carries the
+    object may change its ACL or the other rows.
     """
     if doc.is_folder or not doc.get_doc_before_save() or not doc.has_value_changed('is_private'):
         return
@@ -461,27 +533,36 @@ def sync_s3_privacy(doc, method):
         return
 
     s3 = S3Operations()
-    key = s3.get_key(doc.file_url, doc.content_hash)
+    key = s3.get_key(doc.file_url)
     if not key:
         return
 
     is_private = cint(doc.is_private)
-    try:
-        acl_set = s3.set_acl(key, is_private)
-    except (ClientError, BotoCoreError) as e:
-        frappe.log_error(
-            title="S3 ACL Error",
-            message="Key: {}\nError: {}".format(key, str(e)),
-        )
-        frappe.throw(frappe._("Could not change the S3 access of {0}.").format(doc.file_name))
+    trusted = is_trusted_row(doc, key)
+    acl_set = False
+    if trusted:
+        try:
+            acl_set = s3.set_acl(key, is_private)
+        except (ClientError, BotoCoreError) as e:
+            frappe.log_error(
+                title="S3 ACL Error",
+                message="Key: {}\nError: {}".format(key, str(e)),
+            )
+            # Making a file private still works through the private URL;
+            # making it public must not pretend to have worked.
+            if not is_private:
+                frappe.throw(frappe._("Could not change the S3 access of {0}.").format(doc.file_name))
 
     if is_private:
-        for name in get_files_for_key(s3, key, exclude=doc.name):
-            row = frappe.get_doc('File', name)
-            _move_file_url(row, s3.get_file_url(key, row.file_name, True), 1)
+        if trusted:
+            for name in get_files_for_key(s3, key, exclude=doc.name):
+                row = frappe.get_doc('File', name)
+                _move_file_url(row, s3.get_file_url(key, row.file_name, True), 1)
         _move_file_url(doc, s3.get_file_url(key, doc.file_name, True), 1)
     elif acl_set:
         _move_file_url(doc, s3.get_file_url(key, doc.file_name, False), 0)
+    # Otherwise the object stays private in S3 and the row keeps the
+    # generate_file URL; with is_private 0 every logged-in user may read it.
 
 
 def _move_file_url(file_doc, file_url, is_private):
@@ -600,17 +681,16 @@ def inline_s3_images(html):
 
     for img in soup.find_all("img"):
         src = img.get("src", "")
-        if "/api/method/frappe_s3_attachment.controller.generate_file" not in src:
+        if PRIVATE_URL_PREFIX not in src:
             continue
 
-        parsed = urlparse(src.replace("&amp;", "&"))
-        params = parse_qs(parsed.query)
-        key = params.get("key", [None])[0]
-        file_name = params.get("file_name", [None])[0]
+        # The src may carry the site URL in front of the endpoint.
+        src = src[src.index(PRIVATE_URL_PREFIX):].replace("&amp;", "&")
+        key, file_name = parse_private_url(src)
         if not key:
             continue
 
-        mime_type = mimetypes.guess_type(file_name or key)[0]
+        mime_type = (file_name and mimetypes.guess_type(file_name)[0]) or mimetypes.guess_type(key)[0]
         if not mime_type or not mime_type.startswith("image/"):
             continue
 
@@ -634,7 +714,7 @@ def delete_from_cloud(doc, method):
     if doc.is_folder or not s3_file_regex_match(doc.file_url or ''):
         return
     s3 = S3Operations()
-    key = s3.get_key(doc.file_url, doc.content_hash)
+    key = s3.get_key(doc.file_url)
     if not key or get_files_for_key(s3, key, exclude=doc.name):
         return
     s3.delete_from_s3(key)
