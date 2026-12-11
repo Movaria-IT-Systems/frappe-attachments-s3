@@ -96,6 +96,7 @@ override_doctype_class = {
 doc_events = {
     "File": {
         "after_insert": "frappe_s3_attachment.controller.file_upload_to_s3",
+        "on_update": "frappe_s3_attachment.controller.sync_s3_privacy",
         "on_trash": "frappe_s3_attachment.controller.delete_from_cloud"
     }
 }
