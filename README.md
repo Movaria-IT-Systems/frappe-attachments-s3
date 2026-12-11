@@ -34,8 +34,8 @@ Frappe app to make file upload automatically upload and read from s3.
 
 wkhtmltopdf fetches every image URL left in a page, and Frappe fails the
 whole PDF ("broken image links", 417) if one fetch fails. Before rendering,
-the app therefore replaces S3 images (generate_file URLs, and bucket URLs
-of objects a File row uses):
+the app therefore replaces S3 images in the page body (`<img src>` with a
+generate_file URL, or a path-style bucket URL of an object a File row uses):
 
 - an image the user may read (a File row that carries the object) is
   inlined from S3;
@@ -47,6 +47,12 @@ they may not read. Example: a Documentation Reader without Report 8D read
 gets the publication PDF of an 8D report without the Report 8D pictures.
 To show those pictures, give the role read access to the source doctype;
 the PDF never widens access.
+
+Not covered: the letter head and print-format header/footer (Frappe moves
+them into separate files that wkhtmltopdf fetches itself), CSS `url()`
+images, and virtual-hosted bucket URLs (`https://<bucket>.s3...`). Do not
+put private S3 images there. Public bucket images also pass the File-row
+permission check, so a user who cannot read the row gets the placeholder.
 
 #### License
 

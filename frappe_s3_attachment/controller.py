@@ -712,6 +712,11 @@ def inline_s3_images(html):
       may read a document does not see images that come from documents
       they may not read (e.g. Report 8D pictures in a publication).
     - Bucket URLs that no File row uses are left alone.
+
+    Only the page body reaches this hook: Frappe moves the header and
+    footer HTML (letter head) into separate files before it runs, so S3
+    images there are still fetched by wkhtmltopdf. Virtual-hosted bucket
+    URLs and CSS url() images are not handled either.
     """
     import base64
 
