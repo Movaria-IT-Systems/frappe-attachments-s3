@@ -1,4 +1,6 @@
 import copy
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.parse import quote, unquote
 
@@ -196,7 +198,7 @@ class TestS3Controller(FrappeTestCase):
             with self.assertRaises(frappe.PermissionError):
                 controller.generate_file(KEY, "ZZTEST-bypass.png")
             html = '<img src="{}">'.format(private_url(file_name="ZZTEST-bypass.png"))
-            self.assertNotIn("data:image", controller.inline_s3_images(html))
+            self.assertIn(controller.PLACEHOLDER_IMAGE, controller.inline_s3_images(html))
 
         frappe.set_user(DESK_USER)
         with self.assertRaises(frappe.PermissionError):
@@ -426,6 +428,87 @@ class TestS3Controller(FrappeTestCase):
 
         html = '<img src="https://erp.example.com{}">'.format(private_url(file_name=ODD_NAME))
         self.assertIn("data:image/png;base64,UE5HREFUQQ==", controller.inline_s3_images(html))
+
+    def test_unreadable_image_gets_placeholder(self):
+        """wkhtmltopdf must not fetch an image the user may not read: the fetch
+        fails and get_pdf throws 417 "broken image links" (live finding: a
+        Documentation Reader could not download a publication with a Report 8D
+        picture). The image is replaced, not inlined, and no messages remain."""
+        self._file(private_url(), KEY)
+        html = '<p><img src="https://erp.example.com{}" width="120" height="80" alt="Bild"></p>'.format(
+            private_url().replace("&", "&amp;")
+        )
+        frappe.set_user(DESK_USER)
+        frappe.clear_messages()
+        result = controller.inline_s3_images(html)
+        self.assertNotIn(controller.PRIVATE_URL_PREFIX, result)
+        self.assertIn('src="{}"'.format(controller.PLACEHOLDER_IMAGE), result)
+        for attribute in ('width="120"', 'height="80"', 'alt="Bild"'):
+            self.assertIn(attribute, result)
+        self.assertFalse(frappe.local.message_log)
+        self.client.get_object.assert_not_called()
+
+        # also when the name does not look like an image, and for broken URLs
+        for src in (
+            private_url(file_name="Bericht.pdf"),
+            controller.PRIVATE_URL_PREFIX + "?file_name=x.png",
+        ):
+            result = controller.inline_s3_images('<img src="{}">'.format(src))
+            self.assertNotIn(controller.PRIVATE_URL_PREFIX, result)
+            self.assertIn(controller.PLACEHOLDER_IMAGE, result)
+
+    def test_unreadable_object_gets_placeholder(self):
+        """A missing object or an S3 error must not fail the whole PDF either."""
+        self._file(private_url(), KEY)
+        html = '<img src="{}">'.format(private_url())
+        self.client.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        self.assertIn(controller.PLACEHOLDER_IMAGE, controller.inline_s3_images(html))
+
+        with patch.object(controller.S3Operations, "__init__", side_effect=Exception("no S3 settings")):
+            result = controller.inline_s3_images(html + '<img src="https://example.com/logo.png">')
+        self.assertIn(controller.PLACEHOLDER_IMAGE, result)
+        self.assertIn('src="https://example.com/logo.png"', result)
+
+    def test_bucket_url_images(self):
+        """Bucket URLs of objects with a File row are inlined for readers and
+        replaced for everyone else (a private object would answer 403)."""
+        self._file(private_url(), KEY)
+        html = '<img src="{}">'.format(public_url())
+        self.assertIn("data:image/png;base64,UE5HREFUQQ==", controller.inline_s3_images(html))
+
+        frappe.set_user(DESK_USER)
+        result = controller.inline_s3_images(html)
+        self.assertNotIn(public_url(), result)
+        self.assertIn(controller.PLACEHOLDER_IMAGE, result)
+
+        # objects no File row uses and other sites stay as they are
+        other = public_url(KEY.replace("CD34_", "CD36_"))
+        for src in (other, "https://example.com/logo.png", "/files/logo.png"):
+            self.assertIn('src="{}"'.format(src), controller.inline_s3_images('<img src="{}">'.format(src)))
+
+    def test_pdf_with_unreadable_image_renders(self):
+        """get_pdf renders without the image instead of failing on the 403
+        that generate_file answers for it."""
+        from frappe.utils.pdf import get_pdf
+
+        class Forbidden(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(403)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Forbidden)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        self._file(private_url(), KEY)
+        frappe.set_user(DESK_USER)
+        html = '<html><body><p>ZZTEST</p><img src="http://127.0.0.1:{}{}"></body></html>'.format(
+            server.server_port, private_url()
+        )
+        self.assertTrue(get_pdf(html).startswith(b"%PDF"))
 
     def _toggle(self, file_doc, is_private):
         file_doc = frappe.get_doc("File", file_doc.name)

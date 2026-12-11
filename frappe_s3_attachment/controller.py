@@ -668,43 +668,106 @@ def _migrate_existing_files_job():
     )
 
 
+# Transparent 1x1 GIF that stands in for an image a PDF must not show:
+# wkhtmltopdf has nothing to fetch, and width, height and alt stay.
+PLACEHOLDER_IMAGE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+
+def _parse_image_src(src, public_prefix):
+    """(key, file_name) of an <img> src that points at this bucket, else (None, None)."""
+    src = src.replace("&amp;", "&")
+    if PRIVATE_URL_PREFIX in src:
+        # The src may carry the site URL in front of the endpoint.
+        return parse_private_url(src[src.index(PRIVATE_URL_PREFIX):])
+    return key_from_url(src, public_prefix), None
+
+
+def _can_read_key_quietly(s3, key, rows):
+    """can_read_key without the "no access" messages has_permission logs."""
+    message_log = getattr(frappe.local, "message_log", None)
+    count = len(message_log) if message_log is not None else 0
+    try:
+        return can_read_key(s3, key, rows=rows)
+    finally:
+        if message_log is not None:
+            del message_log[count:]
+
+
+def _hide_image(img):
+    img["src"] = PLACEHOLDER_IMAGE
+    if img.has_attr("srcset"):
+        del img["srcset"]
+
+
 def inline_s3_images(html):
-    """Convert S3 private image URLs to inline base64 so wkhtmltopdf
-    can render them without needing a session cookie. Only images the
-    session user may read are inlined."""
+    """
+    Inline the S3 images of a page as base64 before wkhtmltopdf renders it.
+    wkhtmltopdf fetches every remaining <img> URL, and Frappe's get_pdf
+    fails the whole PDF ("broken image links", 417) if one of them fails.
+
+    - generate_file URLs and bucket URLs of objects the session user may
+      read are inlined from S3, private objects behind a bucket URL too.
+    - Images the user may not read, and objects that cannot be read, get a
+      transparent placeholder, so the PDF renders without them. A user who
+      may read a document does not see images that come from documents
+      they may not read (e.g. Report 8D pictures in a publication).
+    - Bucket URLs that no File row uses are left alone.
+    """
     import base64
 
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "html.parser")
-    s3 = None
+    s3 = public_prefix = bucket = None
 
     for img in soup.find_all("img"):
-        src = img.get("src", "")
-        if PRIVATE_URL_PREFIX not in src:
-            continue
-
-        # The src may carry the site URL in front of the endpoint.
-        src = src[src.index(PRIVATE_URL_PREFIX):].replace("&amp;", "&")
-        key, file_name = parse_private_url(src)
-        if not key:
-            continue
-
-        mime_type = (file_name and mimetypes.guess_type(file_name)[0]) or mimetypes.guess_type(key)[0]
-        if not mime_type or not mime_type.startswith("image/"):
-            continue
+        src = img.get("src") or ""
+        is_private_url = PRIVATE_URL_PREFIX in src
+        if not is_private_url:
+            if "://" not in src:
+                continue
+            if bucket is None:
+                try:
+                    bucket = get_bucket_name() or ""
+                except Exception:
+                    bucket = ""
+            if not bucket or bucket not in src:
+                continue
 
         try:
             if s3 is None:
                 s3 = S3Operations()
-            if not can_read_key(s3, key):
+                public_prefix = s3.get_public_prefix()
+            key, file_name = _parse_image_src(src, public_prefix)
+            if not key:
+                if is_private_url:
+                    _hide_image(img)
+                continue
+
+            rows = get_file_rows_for_key(key, public_prefix)
+            if not is_private_url and not rows:
+                continue
+            if not _can_read_key_quietly(s3, key, rows):
+                _hide_image(img)
+                continue
+
+            mime_type = (file_name and mimetypes.guess_type(file_name)[0]) or mimetypes.guess_type(key)[0]
+            if mime_type and not mime_type.startswith("image/"):
+                # Readable, so wkhtmltopdf may fetch it as before.
                 continue
             response = s3.read_file_from_s3(key)
+            mime_type = mime_type or response.get("ContentType") or ""
+            if not mime_type.startswith("image/"):
+                response["Body"].close()
+                continue
             content = response["Body"].read()
-            b64 = base64.b64encode(content).decode()
-            img["src"] = "data:{};base64,{}".format(mime_type, b64)
+            img["src"] = "data:{};base64,{}".format(mime_type, base64.b64encode(content).decode())
+            if img.has_attr("srcset"):
+                del img["srcset"]
         except Exception:
-            pass
+            # S3 not reachable or the object is gone: the fetch would fail too.
+            if is_private_url or s3 is not None:
+                _hide_image(img)
 
     return str(soup)
 

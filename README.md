@@ -30,6 +30,24 @@ Frappe app to make file upload automatically upload and read from s3.
 4. Delete From Cloud when selected deletes the file form s3 bucket whenever a file
     is deleted from ui. By default the Delete from cloud will be unchecked.
 
+#### Images in PDFs
+
+wkhtmltopdf fetches every image URL left in a page, and Frappe fails the
+whole PDF ("broken image links", 417) if one fetch fails. Before rendering,
+the app therefore replaces S3 images (generate_file URLs, and bucket URLs
+of objects a File row uses):
+
+- an image the user may read (a File row that carries the object) is
+  inlined from S3;
+- an image the user may not read, or an object that cannot be read, becomes
+  a transparent placeholder with the same width, height and alt text.
+
+A user who may read a document does not see images that come from documents
+they may not read. Example: a Documentation Reader without Report 8D read
+gets the publication PDF of an 8D report without the Report 8D pictures.
+To show those pictures, give the role read access to the source doctype;
+the PDF never widens access.
+
 #### License
 
 MIT
