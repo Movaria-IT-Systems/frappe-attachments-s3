@@ -318,19 +318,99 @@ class TestS3Controller(FrappeTestCase):
         unreadable_copy = self._file(private_url(other_key), None, parent=self.desk_todo)
         frappe.db.set_value("File", readable_copy.name, "owner", "Administrator")
         frappe.db.set_value("File", unreadable_copy.name, "owner", PORTAL_USER)
+        # several rows and none carries the object: which one is the upload is unclear
+        unclear_key = KEY.replace("CD34_", "CD36_")
+        unclear = [self._file(private_url(unclear_key), None), self._file(public_url(unclear_key), None, is_private=0)]
+        unclear.append(self._file(private_url(unclear_key, "copy.png"), None, parent=self.desk_todo))
+        frappe.db.set_value("File", unclear[2].name, "owner", "Administrator")
 
         set_s3_content_hash.execute()
         set_s3_content_hash.execute()
 
         hashes = dict(frappe.get_all(
             "File",
-            filters={"name": ("in", [upload_without_hash.name, readable_copy.name, unreadable_copy.name])},
+            filters={"name": ("in", [upload_without_hash.name, readable_copy.name, unreadable_copy.name] + [row.name for row in unclear])},
             fields=["name", "content_hash"],
             as_list=True,
         ))
         self.assertEqual(hashes[upload_without_hash.name], KEY)
         self.assertEqual(hashes[readable_copy.name], other_key)
         self.assertIsNone(hashes[unreadable_copy.name])
+        for row in unclear:
+            self.assertIsNone(hashes[row.name])
+        message = frappe.log_error.call_args.kwargs["message"]
+        self.assertIn(unclear[0].name, message)
+        self.assertIn(unclear[2].name, message)
+
+    def test_administrator_reads_only_rows_that_carry_the_object(self):
+        """The email queue reads attachments as Administrator in a background job
+        (review of N1): a pointer row must not hand out the object there."""
+        original = self._file(private_url(), KEY)
+        pointer = self._file(private_url(file_name="ZZTEST-bypass.png"), None, parent=self.desk_todo)
+
+        with self.assertRaises(frappe.PermissionError):
+            frappe.get_doc("File", pointer.name).get_content()
+        forged = frappe.get_doc("File", pointer.name)
+        forged.content_hash = KEY
+        with self.assertRaises(frappe.PermissionError):
+            forged.get_content()
+        unsaved = S3File({"doctype": "File", "file_url": private_url(), "content_hash": KEY})
+        with self.assertRaises(frappe.PermissionError):
+            unsaved.get_content()
+        self.client.get_object.assert_not_called()
+
+        self.assertEqual(frappe.get_doc("File", original.name).get_content(), b"PNGDATA")
+        # a user who can read the object may still read it through any row
+        frappe.db.set_value("File", original.name, "attached_to_name", self.desk_todo.name)
+        frappe.set_user(DESK_USER)
+        self.assertEqual(frappe.get_doc("File", pointer.name).get_content(), b"PNGDATA")
+
+    def test_pointer_row_cannot_change_url_form(self):
+        """A pointer from an Attach field (public URL, ignore_permissions) cannot be
+        moved to the private URL of the same object by a user who cannot read it."""
+        self._file(private_url(), KEY)
+        frappe.set_user(DESK_USER)
+        pointer = self._insert_file(public_url(), "x.png", parent=self.desk_todo, ignore_permissions=True)
+        self.assertIsNone(pointer.content_hash)
+        pointer = frappe.get_doc("File", pointer.name)
+        pointer.file_url = private_url(file_name="x.png")
+        with self.assertRaises(frappe.PermissionError):
+            pointer.save()
+        pointer.reload()
+        pointer.file_url = private_url(file_name="x.png")
+        pointer.flags.ignore_permissions = True
+        pointer.save()
+        self.assertIsNone(frappe.db.get_value("File", pointer.name, "content_hash"))
+
+    def test_public_url_of_private_object_never_carries_it(self):
+        """Administrator code saving a user's public-URL value must not create a
+        row with is_private 0 that opens the private object to every user."""
+        self._file(private_url(), KEY)
+        for request in (None, frappe._dict()):
+            with patch.object(frappe.local, "request", request, create=True):
+                row = self._insert_file(public_url(), "x.png", parent=self.desk_todo)
+            self.assertIsNone(row.content_hash)
+            self.assertEqual(row.is_private, 0)
+        frappe.set_user(DESK_USER)
+        with self.assertRaises(frappe.PermissionError):
+            controller.generate_file(KEY, FILE_NAME)
+
+        # a public object: copies of its public URL carry it
+        frappe.set_user("Administrator")
+        other_key = KEY.replace("CD34_", "CD35_")
+        self._file(public_url(other_key), other_key, is_private=0)
+        frappe.set_user(DESK_USER)
+        row = self._insert_file(public_url(other_key), "y.png", parent=self.desk_todo)
+        self.assertEqual(row.content_hash, other_key)
+
+    def test_background_administrator_cannot_trust_an_object_nobody_carries(self):
+        """Only an interactive Administrator may link an object that no row carries."""
+        self._file(private_url(), None)
+        row = self._insert_file(private_url(file_name="a.png"), "a.png")
+        self.assertIsNone(row.content_hash)
+        with patch.object(frappe.local, "request", frappe._dict(), create=True):
+            row = self._insert_file(private_url(file_name="b.png"), "b.png")
+        self.assertEqual(row.content_hash, KEY)
 
     def test_inline_only_readable_images(self):
         self._file(private_url(), KEY)
@@ -432,7 +512,8 @@ class TestS3Controller(FrappeTestCase):
         )
         amend_copy.set_is_private()
         self.assertEqual(amend_copy.is_private, 1)
-        self.assertEqual(amend_copy.get_content(), b"PNGDATA")
+        saved_copy = self._file(unquote(private_url()), KEY)
+        self.assertEqual(frappe.get_doc("File", saved_copy.name).get_content(), b"PNGDATA")
         self.client.get_object.assert_called_once_with(Bucket="bucket", Key=KEY)
 
         local = S3File({"doctype": "File", "file_url": "/files/x.png"})

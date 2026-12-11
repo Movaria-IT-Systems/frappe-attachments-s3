@@ -42,7 +42,7 @@ class S3File(File):
         the save is refused. Frappe clears content_hash of remote files on
         every save, so an unchanged row keeps the value it had.
         """
-        from frappe_s3_attachment.controller import can_read_key, is_trusted_row
+        from frappe_s3_attachment.controller import can_read_key, get_file_rows_for_key, is_trusted_row
 
         s3 = self._get_s3_for_url(self.file_url)
         if not s3:
@@ -52,13 +52,26 @@ class S3File(File):
             return
 
         if before is not None and s3.get_key(before.file_url) == key:
-            self.content_hash = key if is_trusted_row(before, key) else None
-            return
+            if is_trusted_row(before, key):
+                self.content_hash = key
+                return
+            if self.file_url == before.file_url:
+                self.content_hash = None
+                return
+            # A row that does not carry the object and changes its URL is
+            # checked like a new one.
 
+        public_prefix = s3.get_public_prefix()
+        rows = get_file_rows_for_key(key, public_prefix)
         user = frappe.session.user
-        if user == "Administrator" or can_read_key(s3, key, exclude=self.name):
-            self.content_hash = key
-        elif self.flags.ignore_permissions and user != "Guest":
+        # Administrator in a background job or other non-interactive code
+        # often saves values that users typed (Attach fields of duplicated or
+        # repeated documents), so only an interactive Administrator may link
+        # an object nobody can read yet.
+        interactive_admin = user == "Administrator" and getattr(frappe.local, "request", None) is not None
+        if interactive_admin or can_read_key(s3, key, exclude=self.name, rows=rows):
+            self.content_hash = key if self._may_carry(key, rows, public_prefix) else None
+        elif (self.flags.ignore_permissions or user == "Administrator") and user != "Guest":
             # System code may link a file the user cannot read; the row then
             # stays a plain pointer that grants nothing.
             self.content_hash = None
@@ -67,6 +80,22 @@ class S3File(File):
                 frappe._("You do not have permission to access this file"),
                 frappe.PermissionError,
             )
+
+    def _may_carry(self, key, rows, public_prefix):
+        """
+        The public bucket URL works only while the object is public-read,
+        that is while another row that carries it uses that URL. A row with
+        the public URL of a private object would get is_private 0 and make
+        the object readable for every user through generate_file.
+        """
+        from frappe_s3_attachment.controller import is_trusted_row
+
+        if not self.file_url.startswith(public_prefix):
+            return True
+        return any(
+            row.name != self.name and is_trusted_row(row, key) and row.file_url.startswith(public_prefix)
+            for row in rows
+        )
 
     @staticmethod
     def _get_s3_for_url(file_url):
@@ -90,7 +119,7 @@ class S3File(File):
             if self.is_folder:
                 frappe.throw(frappe._("Cannot get file contents of a Folder"))
 
-            from frappe_s3_attachment.controller import S3Operations, can_read_key, is_trusted_row
+            from frappe_s3_attachment.controller import S3Operations, can_read_key
 
             s3 = S3Operations()
             key = s3.get_key(self.file_url)
@@ -98,10 +127,11 @@ class S3File(File):
                 frappe.throw(
                     frappe._("Could not fetch file {0} from S3").format(self.file_name)
                 )
-            if (
-                not is_trusted_row(self, key)
-                and frappe.session.user != "Administrator"
-                and not can_read_key(s3, key)
+            # Background jobs such as the email queue run as Administrator
+            # and read the File a user picked, so Administrator gets the
+            # content only from a row that carries the object.
+            if not self._carries_object(s3, key) and (
+                frappe.session.user == "Administrator" or not can_read_key(s3, key)
             ):
                 frappe.throw(
                     frappe._("You do not have permission to access this file"),
@@ -117,6 +147,16 @@ class S3File(File):
                 )
 
         return super().get_content(*args, **kwargs)
+
+    def _carries_object(self, s3, key):
+        """True if the saved row carries the object; the values in memory may
+        not be the ones saved."""
+        from frappe_s3_attachment.controller import is_trusted_row
+
+        if not self.name:
+            return False
+        row = frappe.db.get_value("File", self.name, ["file_url", "content_hash"], as_dict=True)
+        return bool(row) and is_trusted_row(row, key) and s3.get_key(row.file_url) == key
 
     def set_is_private(self):
         """Copies of private S3 files (amend, create_attachment_copy) stay private;
