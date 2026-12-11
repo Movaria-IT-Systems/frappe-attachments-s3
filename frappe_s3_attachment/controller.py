@@ -7,10 +7,12 @@ import random
 import re
 import string
 import unicodedata
+from contextlib import contextmanager
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import boto3
 
+from boto3.exceptions import S3UploadFailedError
 from botocore.client import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -99,6 +101,28 @@ def key_from_url(file_url, public_prefix=None):
 
 def get_bucket_name():
     return frappe.db.get_single_value('S3 File Attachment', 'bucket_name')
+
+
+ACL_REFUSED_CODES = ('AccessControlListNotSupported', 'AccessDenied')
+
+
+def acl_refused(error):
+    """
+    True if S3 refused an ACL: the bucket does not use ACLs or the request
+    is denied. upload_file wraps the ClientError in S3UploadFailedError,
+    which only keeps it as context and in its message.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ClientError):
+            return error.response.get('Error', {}).get('Code') in ACL_REFUSED_CODES
+        if isinstance(error, S3UploadFailedError):
+            message = str(error)
+            if any('({})'.format(code) in message for code in ACL_REFUSED_CODES):
+                return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 class S3Operations(object):
@@ -192,8 +216,21 @@ class S3Operations(object):
             self, file_path, file_name, is_private, parent_doctype, parent_name
     ):
         """
-        Uploads a new file to S3.
-        Strips the file extension to set the content_type in metadata.
+        Uploads a new file to S3 and returns its key. See upload_file.
+        """
+        return self.upload_file(
+            file_path, file_name, is_private, parent_doctype, parent_name
+        )[0]
+
+    def upload_file(
+            self, file_path, file_name, is_private, parent_doctype, parent_name
+    ):
+        """
+        Uploads a new file to S3. Returns (key, public): public is True if
+        the object was made public-read. A bucket that refuses the ACL
+        (bucket owner enforced, Block Public Access, no s3:PutObjectAcl)
+        gets a private object instead, which only the generate_file URL can
+        serve.
         """
         try:
             mime_type = magic.from_file(file_path, mime=True)
@@ -215,21 +252,29 @@ class S3Operations(object):
             },
         }
 
+        public = False
         try:
-            if is_private:
-                self.S3_CLIENT.upload_file(
-                    file_path, self.BUCKET, key, ExtraArgs=extra_args
-                )
-            else:
+            if not is_private:
                 try:
                     public_args = {**extra_args, "ACL": "public-read"}
                     self.S3_CLIENT.upload_file(
                         file_path, self.BUCKET, key, ExtraArgs=public_args
                     )
-                except Exception:
-                    self.S3_CLIENT.upload_file(
-                        file_path, self.BUCKET, key, ExtraArgs=extra_args
+                    public = True
+                except (ClientError, S3UploadFailedError) as e:
+                    if not acl_refused(e):
+                        raise
+                    frappe.log_error(
+                        title="S3 ACL Not Changed",
+                        message="File: {}\nKey: {}\nACL: public-read\nError: {}\n"
+                        "Uploaded as a private object; the file keeps the generate_file URL.".format(
+                            file_name, key, str(e)
+                        ),
                     )
+            if not public:
+                self.S3_CLIENT.upload_file(
+                    file_path, self.BUCKET, key, ExtraArgs=extra_args
+                )
 
         except Exception as e:
             frappe.log_error(
@@ -237,7 +282,7 @@ class S3Operations(object):
                 message="File: {}\nKey: {}\nError: {}".format(file_name, key, str(e)),
             )
             raise
-        return key
+        return key, public
 
     def delete_from_s3(self, key):
         """ Delete file from s3"""
@@ -320,7 +365,7 @@ class S3Operations(object):
             )
         except ClientError as e:
             code = e.response.get('Error', {}).get('Code')
-            if code in ('AccessControlListNotSupported', 'AccessDenied'):
+            if code in ACL_REFUSED_CODES:
                 if code == 'AccessDenied':
                     frappe.log_error(
                         title="S3 ACL Not Changed",
@@ -369,13 +414,16 @@ def file_upload_to_s3(doc, method):
             )
             return
 
-        key = s3_upload.upload_files_to_s3_with_key(
+        key, public = s3_upload.upload_file(
             file_path, doc.file_name,
             doc.is_private, parent_doctype,
             parent_name
         )
 
-        file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
+        # A public file whose object S3 kept private keeps is_private 0 and
+        # the generate_file URL, like a privacy toggle without ACL support:
+        # every logged-in user may read it, the bucket URL would answer 403.
+        file_url = s3_upload.get_file_url(key, doc.file_name, not public)
         os.remove(file_path)
         frappe.db.sql("""UPDATE `tabFile` SET file_url=%s, folder=%s,
             old_parent=%s, content_hash=%s WHERE name=%s""", (
@@ -444,13 +492,13 @@ def upload_existing_files_s3(name):
         if not os.path.exists(file_path):
             return
 
-        key = s3_upload.upload_files_to_s3_with_key(
+        key, public = s3_upload.upload_file(
             file_path, doc.file_name,
             doc.is_private, parent_doctype,
             parent_name
         )
 
-        file_url = s3_upload.get_file_url(key, doc.file_name, doc.is_private)
+        file_url = s3_upload.get_file_url(key, doc.file_name, not public)
 
         # Remove file from local.
         os.remove(file_path)
@@ -508,12 +556,12 @@ def get_files_for_key(s3, key, exclude=None):
     ]
 
 
-def can_read_key(s3, key, exclude=None, rows=None):
-    """True if the session user may read a File row that carries the object."""
+def can_read_key(s3, key, exclude=None, rows=None, user=None):
+    """True if the user (default: session user) may read a File row that carries the object."""
     if rows is None:
         rows = get_file_rows_for_key(key, s3.get_public_prefix())
     return any(
-        frappe.has_permission('File', 'read', doc=row.name)
+        frappe.has_permission('File', 'read', doc=row.name, user=user)
         for row in rows
         if row.name != exclude and is_trusted_row(row, key)
     )
@@ -682,12 +730,46 @@ def _parse_image_src(src, public_prefix):
     return key_from_url(src, public_prefix), None
 
 
+@contextmanager
+def inline_images_as(user):
+    """
+    Decide which S3 images a PDF rendered inside this block may show with
+    the permissions of `user` instead of the session user. Used where a job
+    running as Administrator renders a print for someone else (the email
+    queue). None keeps the session user.
+    """
+    previous = getattr(frappe.local, "s3_inline_user", None)
+    frappe.local.s3_inline_user = user or previous
+    try:
+        yield
+    finally:
+        frappe.local.s3_inline_user = previous
+
+
+def get_inline_user():
+    """User whose permissions decide which S3 images a PDF may show."""
+    return getattr(frappe.local, "s3_inline_user", None) or frappe.session.user
+
+
+def email_queue_user(queue_doc):
+    """
+    User a print attached to a queued email is rendered for: the user who
+    queued the email. The flush job runs as Administrator, so without this
+    a user could mail themselves (or anyone) S3 images they may not read.
+    Emails queued by Administrator (scheduler notifications) keep it.
+    """
+    owner = queue_doc.get("owner")
+    if not owner or owner == "Administrator":
+        return None
+    return owner
+
+
 def _can_read_key_quietly(s3, key, rows):
-    """can_read_key without the "no access" messages has_permission logs."""
+    """can_read_key for get_inline_user() without the "no access" messages has_permission logs."""
     message_log = getattr(frappe.local, "message_log", None)
     count = len(message_log) if message_log is not None else 0
     try:
-        return can_read_key(s3, key, rows=rows)
+        return can_read_key(s3, key, rows=rows, user=get_inline_user())
     finally:
         if message_log is not None:
             del message_log[count:]
@@ -705,8 +787,10 @@ def inline_s3_images(html):
     wkhtmltopdf fetches every remaining <img> URL, and Frappe's get_pdf
     fails the whole PDF ("broken image links", 417) if one of them fails.
 
-    - generate_file URLs and bucket URLs of objects the session user may
-      read are inlined from S3, private objects behind a bucket URL too.
+    - generate_file URLs and bucket URLs of objects the user may read are
+      inlined from S3, private objects behind a bucket URL too. The user is
+      the session user, or the one set with inline_images_as (the sender of
+      a queued email whose print the flush job renders as Administrator).
     - Images the user may not read, and objects that cannot be read, get a
       transparent placeholder, so the PDF renders without them. A user who
       may read a document does not see images that come from documents

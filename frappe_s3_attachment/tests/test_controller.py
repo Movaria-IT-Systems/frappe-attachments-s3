@@ -1,10 +1,14 @@
+import base64
 import copy
+import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.parse import quote, unquote
 
 import frappe
+from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError, EndpointConnectionError
 from frappe.tests.utils import FrappeTestCase
 
@@ -18,6 +22,10 @@ FILE_NAME = "Bericht März.png"
 ODD_NAME = "ZZTEST a&b #c +d %e 😀.png"
 PORTAL_USER = "test-bench-visitor@example.com"
 DESK_USER = "test1@example.com"
+# 1x1 PNG, so wkhtmltopdf can render the inlined image
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 
 
 def private_url(key=KEY, file_name=FILE_NAME):
@@ -510,6 +518,81 @@ class TestS3Controller(FrappeTestCase):
         )
         self.assertTrue(get_pdf(html).startswith(b"%PDF"))
 
+    def _email_queue(self, owner, parent):
+        """An Email Queue row the way Communication/make with attach_document_print stores it."""
+        return frappe.get_doc(
+            {
+                "doctype": "Email Queue",
+                "owner": owner,
+                "attachments": json.dumps(
+                    [
+                        {
+                            "print_format_attachment": 1,
+                            "doctype": parent.doctype,
+                            "name": parent.name,
+                            "print_format": "Standard",
+                            "print_letterhead": False,
+                        }
+                    ]
+                ),
+            }
+        )
+
+    def _email_print(self, queue):
+        """Build the attachments like the email flush job (as Administrator)."""
+        from frappe.email.doctype.email_queue.email_queue import SendMailContext
+
+        frappe.set_user("Administrator")
+        with patch.object(SendMailContext, "_store_file"):
+            return SendMailContext(queue).attachments
+
+    def test_email_print_shows_only_images_the_sender_may_read(self):
+        """The flush job renders prints of queued emails as Administrator; S3
+        images in them follow the permissions of the user who queued the
+        email (live finding: a Projects User mailed a Task print with a
+        Report 8D picture)."""
+        self._file(private_url(), KEY)
+        html = '<p><img src="{}"></p>'.format(private_url().replace("&", "&amp;"))
+        seen = []
+
+        def fake_attach_print(**kwargs):
+            seen.append(controller.get_inline_user())
+            from frappe.utils.pdf import inline_private_images
+
+            return {"fname": "x.pdf", "fcontent": inline_private_images(html)}
+
+        with patch.object(frappe, "attach_print", side_effect=fake_attach_print):
+            attachments = self._email_print(self._email_queue(DESK_USER, self.desk_todo))
+            self.assertIn(controller.PLACEHOLDER_IMAGE, attachments[0]["fcontent"])
+            self.client.get_object.assert_not_called()
+
+            # mails queued by Administrator (notifications) keep the images
+            attachments = self._email_print(self._email_queue("Administrator", self.desk_todo))
+            self.assertIn("data:image/png;base64,UE5HREFUQQ==", attachments[0]["fcontent"])
+
+            # a sender who may read the image still gets it
+            self._file(private_url(), KEY, parent=self.desk_todo)
+            attachments = self._email_print(self._email_queue(DESK_USER, self.desk_todo))
+            self.assertIn("data:image/png;base64,UE5HREFUQQ==", attachments[0]["fcontent"])
+
+        self.assertEqual(seen, [DESK_USER, "Administrator", DESK_USER])
+        self.assertIsNone(getattr(frappe.local, "s3_inline_user", None))
+        self.assertEqual(controller.get_inline_user(), "Administrator")
+
+    def test_email_print_pdf_is_rendered_for_the_sender(self):
+        """The same through frappe.attach_print and get_pdf."""
+        self.client.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=PNG))}
+        self._file(private_url(), KEY)
+        self.desk_todo.db_set("description", '<p>ZZTEST</p><img src="{}">'.format(private_url()))
+
+        attachments = self._email_print(self._email_queue(DESK_USER, self.desk_todo))
+        self.assertTrue(attachments[0]["fcontent"].startswith(b"%PDF"))
+        self.client.get_object.assert_not_called()
+
+        attachments = self._email_print(self._email_queue("Administrator", self.desk_todo))
+        self.assertTrue(attachments[0]["fcontent"].startswith(b"%PDF"))
+        self.client.get_object.assert_called_once_with(Bucket="bucket", Key=KEY)
+
     def _toggle(self, file_doc, is_private):
         file_doc = frappe.get_doc("File", file_doc.name)
         file_doc._doc_before_save = copy.deepcopy(file_doc)
@@ -603,16 +686,19 @@ class TestS3Controller(FrappeTestCase):
         local.set_is_private()
         self.assertEqual(local.is_private, 0)
 
-    def _upload(self, attached_to_field, file_name):
+    def _upload(self, attached_to_field, file_name, is_private=1):
         contact = frappe.get_doc({"doctype": "Contact", "first_name": "ZZTEST S3", "image": "/files/old.png"})
         contact.name = "ZZTEST-" + frappe.generate_hash(length=8)
         contact.db_insert()
         local_name = "zztest-{}-{}".format(frappe.generate_hash(length=6), file_name)
-        with open(frappe.get_site_path("private", "files", local_name), "wb") as f:
+        folder = ("private", "files") if is_private else ("public", "files")
+        local_path = frappe.get_site_path(*folder, local_name)
+        with open(local_path, "wb") as f:
             f.write(b"data")
+        self.addCleanup(lambda: os.path.exists(local_path) and os.remove(local_path))
         doc = frappe._dict(
-            name="ZZTEST-none", is_folder=0, is_private=1, file_name=file_name,
-            file_url="/private/files/" + local_name,
+            name="ZZTEST-none", is_folder=0, is_private=is_private, file_name=file_name,
+            file_url=("/private/files/" if is_private else "/files/") + local_name,
             attached_to_doctype="Contact", attached_to_name=contact.name, attached_to_field=attached_to_field,
         )
         with patch.object(frappe.db, "commit"):
@@ -626,3 +712,41 @@ class TestS3Controller(FrappeTestCase):
 
         image, doc = self._upload("image", "photo.png")
         self.assertEqual(image, doc.file_url)
+
+    def test_public_upload_with_acl_gets_public_url(self):
+        _, doc = self._upload(None, "public.png", is_private=0)
+        self.assertEqual(doc.file_url, public_url(doc.content_hash))
+        self.assertEqual(self.client.upload_file.call_count, 1)
+        self.assertEqual(self.client.upload_file.call_args.kwargs["ExtraArgs"]["ACL"], "public-read")
+
+    def test_public_upload_without_acl_support_keeps_private_url(self):
+        """A bucket that refuses public-read gets a private object; the bucket
+        URL would answer 403 for everyone (live finding), so the row keeps
+        is_private 0 with the generate_file URL, like a privacy toggle."""
+        for error in (
+            S3UploadFailedError(
+                "Failed to upload x to bucket/key: An error occurred (AccessControlListNotSupported) "
+                "when calling the PutObject operation: The bucket does not allow ACLs"
+            ),
+            ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject"),
+        ):
+            self.client.upload_file.reset_mock()
+            self.client.upload_file.side_effect = [error, None]
+            frappe.log_error.reset_mock()
+            _, doc = self._upload(None, "public.png", is_private=0)
+
+            self.assertEqual(doc.file_url, private_url(doc.content_hash, "public.png"))
+            self.assertEqual(self.client.upload_file.call_count, 2)
+            self.assertNotIn("ACL", self.client.upload_file.call_args.kwargs["ExtraArgs"])
+            frappe.log_error.assert_called_once()
+            self.assertEqual(frappe.log_error.call_args.kwargs["title"], "S3 ACL Not Changed")
+
+    def test_unexpected_upload_error_is_not_swallowed(self):
+        """Only a refused ACL falls back to a private object."""
+        self.client.upload_file.side_effect = S3UploadFailedError(
+            "Failed to upload x to bucket/key: An error occurred (InternalError) when calling the PutObject operation"
+        )
+        with self.assertRaises(S3UploadFailedError):
+            self._upload(None, "public.png", is_private=0)
+        self.assertEqual(self.client.upload_file.call_count, 1)
+        self.assertEqual(frappe.log_error.call_args.kwargs["title"], "S3 Upload Error")

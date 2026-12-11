@@ -30,6 +30,15 @@ Frappe app to make file upload automatically upload and read from s3.
 4. Delete From Cloud when selected deletes the file form s3 bucket whenever a file
     is deleted from ui. By default the Delete from cloud will be unchecked.
 
+#### Public files
+
+A public file is uploaded with the `public-read` ACL and served from its
+bucket URL. If the bucket refuses the ACL (ACLs disabled, Block Public
+Access, no `s3:PutObjectAcl`), the object stays private, an "S3 ACL Not
+Changed" entry goes to the Error Log, and the file keeps is_private 0 with
+the generate_file URL: every logged-in user may download it, as after
+making a file public in such a bucket.
+
 #### Images in PDFs
 
 wkhtmltopdf fetches every image URL left in a page, and Frappe fails the
@@ -47,6 +56,14 @@ they may not read. Example: a Documentation Reader without Report 8D read
 gets the publication PDF of an 8D report without the Report 8D pictures.
 To show those pictures, give the role read access to the source doctype;
 the PDF never widens access.
+
+Prints attached to queued emails (attach document print, notifications)
+are rendered later by the email job, which runs as Administrator. Their S3
+images follow the permissions of the user who queued the email, so a user
+cannot mail out (or get back as the stored PDF) images they may not read.
+Emails queued by Administrator, such as scheduled notifications, keep all
+images. Other background jobs a user starts (e.g. multi-document PDF
+downloads) already run as that user.
 
 Not covered: the letter head and print-format header/footer (Frappe moves
 them into separate files that wkhtmltopdf fetches itself), CSS `url()`
