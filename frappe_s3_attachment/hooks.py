@@ -93,6 +93,11 @@ override_doctype_class = {
     "File": "frappe_s3_attachment.s3_file.S3File"
 }
 
+# PDF patches (see overrides.py). With developer_mode off, nothing else
+# imports this app in a request or a forked RQ job before a print renders.
+before_request = ["frappe_s3_attachment.overrides.apply"]
+before_job = ["frappe_s3_attachment.overrides.apply"]
+
 doc_events = {
     "File": {
         "after_insert": "frappe_s3_attachment.controller.file_upload_to_s3",

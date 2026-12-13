@@ -1,1 +1,2 @@
 frappe_s3_attachment.patches.mark_s3_copies_private
+frappe_s3_attachment.patches.set_s3_content_hash
