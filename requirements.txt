@@ -1,1 +1,2 @@
 python-magic==0.4.18
+boto3>=1.28,<2

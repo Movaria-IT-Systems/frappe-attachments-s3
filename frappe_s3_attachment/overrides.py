@@ -14,6 +14,8 @@ from functools import cached_property
 import frappe
 
 _MARK = "_frappe_s3_attachment"
+# Function in frappe.utils.pdf and the value of `pdf_generator` it answers to (Frappe 16).
+_OTHER_GENERATORS = (("get_chrome_pdf", "chrome"), ("get_plutoprint_pdf", "PlutoPrint"))
 
 
 def apply():
@@ -30,12 +32,14 @@ def is_applied():
     from frappe.automation.doctype.auto_repeat.auto_repeat import AutoRepeat
     from frappe.email.doctype.email_queue.email_queue import SendMailContext
 
+    generators = [getattr(pdf, name) for name, _generator in _OTHER_GENERATORS if hasattr(pdf, name)]
     return all(
         getattr(func, _MARK, False)
         for func in (
             pdf.inline_private_images,
             SendMailContext.attachments.func,
             AutoRepeat.send_notification,
+            *generators,
         )
     )
 
@@ -59,6 +63,27 @@ def _patch_pdf():
         return original(inline_s3_images(html))
 
     pdf.inline_private_images = inline_private_images
+
+    # Frappe 16 has two more PDF generators. They load images by their address and
+    # never call inline_private_images, so a private S3 image would be missing.
+    for name, generator_name in _OTHER_GENERATORS:
+        generator = getattr(pdf, name, None)
+        if generator is not None and not getattr(generator, _MARK, False):
+            setattr(pdf, name, _with_s3_images(generator, generator_name))
+
+
+def _with_s3_images(generator, generator_name):
+    @_mark
+    def render(print_format, html, options, output, pdf_generator=None):
+        # Frappe asks every generator in turn; only the one that is meant renders.
+        if pdf_generator == generator_name:
+            from frappe_s3_attachment.controller import inline_s3_images
+
+            html = inline_s3_images(html)
+        return generator(print_format, html, options, output, pdf_generator=pdf_generator)
+
+    render.__name__ = getattr(generator, "__name__", render.__name__)
+    return render
 
 
 def _patch_email_queue():
