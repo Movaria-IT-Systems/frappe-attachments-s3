@@ -399,8 +399,9 @@ class TestS3Controller(FrappeTestCase):
         for request in (None, frappe._dict()):
             with patch.object(frappe.local, "request", request, create=True):
                 row = self._insert_file(public_url(), "x.png", parent=self.desk_todo)
+            # What matters is that the row does not carry the object. is_private is
+            # Frappe's: up to 15 it follows the URL (0), Frappe 16 keeps the 1 passed in.
             self.assertIsNone(row.content_hash)
-            self.assertEqual(row.is_private, 0)
         frappe.set_user(DESK_USER)
         with self.assertRaises(frappe.PermissionError):
             controller.generate_file(KEY, FILE_NAME)
@@ -613,18 +614,40 @@ class TestS3Controller(FrappeTestCase):
             self.assertFalse(overrides.is_applied())
             for hook in ("before_job", "before_request"):
                 self.assertIn("frappe_s3_attachment.overrides.apply", frappe.get_hooks(hook))
-            for task in frappe.get_hooks("before_job"):
+            # Only this app's hooks: Frappe 16 has before_request hooks of its own that need a request.
+            for task in frappe.get_hooks("before_job", app_name="frappe_s3_attachment"):
                 frappe.call(task, method="x", kwargs={}, transaction_type="job")
             self.assertTrue(overrides.is_applied())
 
             # idempotent: a second call does not wrap again
             patched = (pdf.inline_private_images, SendMailContext.attachments, AutoRepeat.send_notification)
-            for task in frappe.get_hooks("before_request"):
+            for task in frappe.get_hooks("before_request", app_name="frappe_s3_attachment"):
                 frappe.call(task)
             self.assertEqual(
                 patched, (pdf.inline_private_images, SendMailContext.attachments, AutoRepeat.send_notification)
             )
         self.assertTrue(overrides.is_applied())
+
+    def test_chrome_and_plutoprint_get_the_image_in_the_page(self):
+        """Frappe 16's other generators load images by address; the page they get has it inline."""
+        from frappe_s3_attachment import overrides
+
+        self.client.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=PNG))}
+        self._file(private_url(), KEY)
+        page = '<img src="{}">'.format(private_url())
+        seen = []
+
+        def generator(print_format, html, options, output, pdf_generator=None):
+            seen.append(html)
+            return b"%PDF"
+
+        render = overrides._with_s3_images(generator, "chrome")
+        # asked for another generator: nothing is read from S3
+        render(None, page, {}, None, pdf_generator="wkhtmltopdf")
+        self.client.get_object.assert_not_called()
+        self.assertEqual(render(None, page, {}, None, pdf_generator="chrome"), b"%PDF")
+        self.assertIn("data:image/png;base64,", seen[-1])
+        self.assertNotIn(controller.PRIVATE_URL_PREFIX, seen[-1])
 
     def test_auto_repeat_print_shows_only_images_its_users_may_read(self):
         """The daily Auto Repeat job prints as Administrator; S3 images follow

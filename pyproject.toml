@@ -1,0 +1,23 @@
+[project]
+name = "frappe_s3_attachment"
+authors = [
+    { name = "Frappe", email = "ramesh.ravi@zerodha.com"}
+]
+description = "Frappe app to make file upload to S3 through attach file option."
+requires-python = ">=3.10"
+readme = "README.md"
+dynamic = ["version"]
+dependencies = [
+    # frappe is installed and managed by bench.
+    "python-magic==0.4.18",
+    # Frappe 15 ships boto3 itself, Frappe 16 no longer does.
+    "boto3>=1.28,<2",
+]
+
+[build-system]
+requires = ["flit_core >=3.4,<4"]
+build-backend = "flit_core.buildapi"
+
+# These dependencies are only installed when developer mode is enabled
+[tool.bench.dev-dependencies]
+# package_name = "~=1.1.0"

@@ -461,7 +461,10 @@ def file_upload_to_s3(doc, method):
                 parent_doctype, parent_name, image_field, file_url, update_modified=False
             )
 
-        frappe.db.commit()
+        # Up to Frappe 15 the new URL is committed right here. Frappe 16 does not let
+        # a document hook commit (it warns and ignores it): the request commits it.
+        if not getattr(frappe.db, "_disable_transaction_control", 0):
+            frappe.db.commit()
 
 
 @frappe.whitelist()
